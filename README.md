@@ -1,7 +1,8 @@
-# MUSE2API
+# MUSE-FLOW2API
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.0.0-brightgreen" alt="Version 2.0.0" />
+  <img src="https://img.shields.io/badge/Version-2.0.6%2BFlow-brightgreen" alt="Version 2.0.6+Flow" />
+  <img src="https://img.shields.io/badge/Google%20Flow-Image%20%26%20Video-4285F4" alt="Google Flow Image and Video" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Rust-Tokio%20Noise%20Worker-orange?logo=rust" alt="Rust Worker" />
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi" alt="FastAPI" />
@@ -10,11 +11,24 @@
   <img src="https://img.shields.io/badge/License-MIT-lightgrey" alt="License" />
 </p>
 
-Chuyển đổi toàn bộ năng lực đa phương thức của **[muse.ai](https://muse.ai/)** (hội thoại AI, tạo/sửa ảnh Muse Image 2, tạo video Muse Video 2 có âm thanh đồng bộ) thành **RESTful API tương thích OpenAI và Anthropic**.
+Bản fork từ **[HadesDev99/muse2api](https://github.com/HadesDev99/muse2api)** mở rộng thêm tích hợp **Google Flow (`flow-image` & `flow-video`)** bên cạnh toàn bộ năng lực đa phương thức của **[muse.ai](https://muse.ai/)** (hội thoại AI, tạo/sửa ảnh Muse Image 2, tạo video Muse Video 2 có âm thanh đồng bộ), gom chung thành **RESTful API tương thích OpenAI và Anthropic**.
 
 Từ phiên bản **v2.0.0**, Muse2API thay thế hoàn toàn luồng Chromium nặng nề trên đường nóng bằng **Rust Tokio Noise Worker (`muse-noise-worker`)** nói chuyện trực tiếp với máy chủ Muse qua giao thức mã hóa `Noise_XX_25519_AESGCM_SHA256`, kết hợp **SQLite WAL + bộ lập lịch chỉ mục `O(1)/O(log N)`** và **kho Proxy WireGuard (`wireproxy`) / HTTP / SOCKS5 tích hợp sẵn**. Container giảm khoảng **88% RAM**, chịu tải **1000+ yêu cầu đồng thời** và quản lý mượt **100.000+ tài khoản**.
 
-> **Bản Việt hóa đầy đủ** (mặc định Tiếng Việt, hỗ trợ chuyển đổi `Tiếng Việt / English / Tiếng Trung` ngay trên giao diện Web), phát triển và mở rộng từ kho gốc [czg86389-hub/muse2api](https://github.com/czg86389-hub/muse2api).
+> **Về bản fork này**: Phát triển từ [HadesDev99/muse2api](https://github.com/HadesDev99/muse2api) (gốc [czg86389-hub/muse2api](https://github.com/czg86389-hub/muse2api)) để bổ sung hỗ trợ tạo ảnh & video qua **Google Flow** bằng cầu nối phía host (`tools/flow_bridge.py` + `ego lite`), quản lý profile Flow ngay trên giao diện quản trị và bộ cài đặt/khay hệ thống Windows (`setup.bat`, `run.bat`).
+
+---
+
+## Điểm mới ở bản fork: Tích hợp Google Flow
+
+- **Model `flow-image` & `flow-video`**: Gọi trực tiếp qua các endpoint chuẩn `/v1/images/generations` và `/v1/videos`, trả về và lưu tệp media giống hệt các model Muse:
+  - `flow-image`: Tạo 1 ảnh văn bản sang ảnh với các tỉ lệ `16:9`, `9:16`, `1:1`, `4:3`, `3:4`.
+  - `flow-video`: Tạo 1 video (`3`–`10` giây, độ phân giải `360p` hoặc `720p`, tỉ lệ `16:9` hoặc `9:16`), tự xác nhận phê duyệt chi tiêu Flow credits cho đúng 1 video.
+- **Cầu nối host (`tools/flow_bridge.py`) + nhiều profile `ego lite`**: Chạy trên máy host tại `127.0.0.1:18701` (xác thực qua `FLOW_BRIDGE_TOKEN`), sử dụng các profile đã đăng nhập Google Flow trong `ego-browser` (không dùng profile mặc định). Ở chế độ `auto`, khi gặp lỗi chưa đăng nhập / không có quyền / thiếu profile / hết tín dụng, bridge tự chuyển sang profile tiếp theo; hoặc truyền `profile` cụ thể trong request.
+- **Quản lý tài khoản Flow & Playground trên `/admin`**: Tab **Pool tài khoản** có thẻ **Tài khoản Flow** (`/admin/flow/profiles`, lưu lựa chọn tại `data/flow_profiles.json`) cho phép tick chọn các profile `ego lite` đang hoạt động; tab **Playground** hỗ trợ chọn trực tiếp `flow-image`, `flow-video` và profile tương ứng.
+- **Khởi chạy 1 chạm trên Windows**:
+  - `setup.bat` (`tools/setup.ps1`): Tự kiểm tra Docker Desktop, Python 3.9+ và `ego lite`, tạo `.env` và tự sinh `MUSE2API_KEY` + `FLOW_BRIDGE_TOKEN`, build & khởi chạy container.
+  - `run.bat` (`tools/run.vbs` + `tools/tray.ps1`): Chạy nền ở khay hệ thống Windows, tự giữ `flow_bridge.py` và Docker container luôn sẵn sàng, có tùy chọn mở trang quản trị, xem trạng thái, khởi động lại bridge và tự chạy cùng Windows.
 
 ---
 
@@ -38,6 +52,7 @@ Client (OpenAI SDK / Anthropic SDK / curl / Web UI)
         ▼
 FastAPI Gateway (:18610) + SQLite WAL (data/muse2api.db)
         ├──► Rust Tokio Noise Worker (127.0.0.1:18619) ──► Noise WS Pool ──► muse.ai
+        ├──► Google Flow Host Bridge (tools/flow_bridge.py :18701) ──► ego-browser ──► flow.google.com
         ├──► WireGuard / HTTP / SOCKS5 Proxy Pool (wireproxy :18801..18820)
         └──► Chromium CDP (chỉ dùng khi Guided Login / Auto-Import / Fallback)
 ```
@@ -286,6 +301,36 @@ curl -L "http://127.0.0.1:18610/v1/videos/<task_id>/content" \
 
 Các tùy chọn nâng cao trên `/v1/videos`: `video_mode` (`edit` hoặc `extend`), thẻ tham chiếu `@Image1` / `@Video1` / `@Audio1`, kèm tư liệu `videos`, `audios`, `files`.
 
+### 4b. Tạo ảnh & video qua Google Flow (`flow-image` / `flow-video`)
+
+Đảm bảo đã chạy `tools/flow_bridge.py` trên máy host (hoặc mở qua `run.bat`), thiết lập `FLOW_BRIDGE_TOKEN` trùng với container và tick ít nhất một profile `ego lite` trong mục **Tài khoản Flow** của `/admin`:
+
+```bash
+# Tạo ảnh qua Google Flow (tỉ lệ: 16:9, 9:16, 1:1, 4:3, 3:4)
+curl -X POST "http://127.0.0.1:18610/v1/images/generations" \
+  -H "Authorization: Bearer $MUSE2API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "flow-image",
+    "prompt": "Quán cà phê Sài Gòn buổi sáng có nắng xiên qua hàng cây",
+    "size": "16:9",
+    "profile": "auto"
+  }'
+
+# Tạo video qua Google Flow (3-10 giây, 360p/720p, 16:9 hoặc 9:16)
+curl -X POST "http://127.0.0.1:18610/v1/videos" \
+  -H "Authorization: Bearer $MUSE2API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "flow-video",
+    "prompt": "Gió thổi nhẹ qua cánh đồng lúa chín lúc hoàng hôn",
+    "duration": 5,
+    "size": "16:9",
+    "resolution": "720p",
+    "profile": "auto"
+  }'
+```
+
 ### 5. Giới hạn tư liệu tham chiếu
 
 | Hạng mục | Giới hạn |
@@ -311,6 +356,9 @@ Các tùy chọn nâng cao trên `/v1/videos`: `video_mode` (`edit` hoặc `exte
 | Tên biến | Mặc định | Mô tả |
 |---|---|---|
 | `MUSE2API_KEY` | Tự sinh | Khóa xác thực trang quản trị và API (bắt đầu bằng `m2a_`) |
+| `FLOW_BRIDGE_TOKEN` | Tự sinh (`setup.bat`) | Token dùng chung giữa container và `tools/flow_bridge.py` trên host cho `flow-image` / `flow-video` |
+| `FLOW_BRIDGE_URL` | `http://host.docker.internal:18701/generate` | Địa chỉ endpoint của `flow_bridge.py` phía host |
+| `FLOW_PROFILES` | `flow_01,flow_02,flow_03` | Danh sách tên profile `ego lite` mặc định khi chưa lưu chọn trong `data/flow_profiles.json` |
 | `MUSE2API_HOST` | `0.0.0.0` | IP lắng nghe của FastAPI bên trong dịch vụ |
 | `MUSE2API_PORT` | `18610` | Cổng HTTP của dịch vụ |
 | `MUSE2API_PUBLIC_BASE` | Trống | URL công khai bên ngoài (ví dụ `https://api.yourdomain.com`) |
