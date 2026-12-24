@@ -23,9 +23,9 @@ Từ phiên bản **v2.0.0**, Muse2API thay thế hoàn toàn luồng Chromium n
 
 ## Điểm mới ở bản fork: Tích hợp Google Flow
 
-- **Model `flow-image` & `flow-video`**: Gọi trực tiếp qua các endpoint chuẩn `/v1/images/generations` và `/v1/videos`, trả về và lưu tệp media giống hệt các model Muse:
-  - `flow-image`: Tạo 1 ảnh văn bản sang ảnh với các tỉ lệ `16:9`, `9:16`, `1:1`, `4:3`, `3:4`.
-  - `flow-video`: Tạo 1 video (`3`–`10` giây, độ phân giải `360p` hoặc `720p`, tỉ lệ `16:9` hoặc `9:16`), tự xác nhận phê duyệt chi tiêu Flow credits cho đúng 1 video.
+- **Model `flow-image` & `flow-video`**: Gọi trực tiếp qua các endpoint chuẩn `/v1/images/generations`, `/v1/images/edits` và `/v1/videos`, trả về và lưu tệp media giống hệt các model Muse:
+  - `flow-image`: Tạo 1 ảnh văn bản sang ảnh hoặc chỉnh sửa / tạo theo tối đa **4 ảnh tham chiếu** với các tỉ lệ `16:9`, `9:16`, `1:1`, `4:3`, `3:4`.
+  - `flow-video`: Tạo 1 video (`3`–`10` giây, độ phân giải `360p` hoặc `720p`, tỉ lệ `16:9` hoặc `9:16`, tùy chọn kèm tối đa **4 ảnh tham chiếu**), tự xác nhận phê duyệt chi tiêu Flow credits cho đúng 1 video.
 - **Cầu nối host (`tools/flow_bridge.py`) + nhiều profile `ego lite` chạy song song**: Chạy trên máy host tại `127.0.0.1:18701` (xác thực qua `FLOW_BRIDGE_TOKEN`), sử dụng các profile đã đăng nhập Google Flow trong `ego-browser` (không dùng profile mặc định). Hỗ trợ **chạy song song nhiều job** (`FLOW_MAX_CONCURRENCY=4`, `FLOW_MAX_PER_PROFILE=2`), tự ưu tiên phân bổ vào profile đang rảnh nhất và xếp hàng chờ (`FLOW_MAX_QUEUE=32`) thay vì từ chối `429` ngay. Ở chế độ `auto`, khi gặp lỗi chưa đăng nhập / không có quyền / thiếu profile / hết tín dụng, bridge tự chuyển sang profile tiếp theo; hoặc truyền `profile` cụ thể trong request.
 - **Quản lý tài khoản Flow & Playground trên `/admin`**: Tab **Pool tài khoản** có thẻ **Tài khoản Flow** (`/admin/flow/profiles`, lưu lựa chọn tại `data/flow_profiles.json`) cho phép tick chọn các profile `ego lite` đang hoạt động; tab **Playground** hỗ trợ chọn trực tiếp `flow-image`, `flow-video` và profile tương ứng.
 - **Khởi chạy 1 chạm trên Windows**:
@@ -310,7 +310,7 @@ Các tùy chọn nâng cao trên `/v1/videos`: `video_mode` (`edit` hoặc `exte
 Đảm bảo đã chạy `tools/flow_bridge.py` trên máy host (hoặc mở qua `run.bat`), thiết lập `FLOW_BRIDGE_TOKEN` trùng với container và tick ít nhất một profile `ego lite` trong mục **Tài khoản Flow** của `/admin`:
 
 ```bash
-# Tạo ảnh qua Google Flow (tỉ lệ: 16:9, 9:16, 1:1, 4:3, 3:4)
+# Tạo ảnh qua Google Flow (tỉ lệ: 16:9, 9:16, 1:1, 4:3, 3:4; tùy chọn kèm tối đa 4 ảnh tham chiếu)
 curl -X POST "http://127.0.0.1:18610/v1/images/generations" \
   -H "Authorization: Bearer $MUSE2API_KEY" \
   -H "Content-Type: application/json" \
@@ -318,16 +318,27 @@ curl -X POST "http://127.0.0.1:18610/v1/images/generations" \
     "model": "flow-image",
     "prompt": "Quán cà phê Sài Gòn buổi sáng có nắng xiên qua hàng cây",
     "size": "16:9",
+    "images": [{"url": "https://example.com/ref.png"}],
     "profile": "auto"
   }'
 
-# Tạo video qua Google Flow (3-10 giây, 360p/720p, 16:9 hoặc 9:16)
+# Sửa ảnh qua Google Flow bằng multipart/form-data (/v1/images/edits)
+curl -X POST "http://127.0.0.1:18610/v1/images/edits" \
+  -H "Authorization: Bearer $MUSE2API_KEY" \
+  -F "model=flow-image" \
+  -F "prompt=Đổi bối cảnh sang mưa đêm neon" \
+  -F "size=16:9" \
+  -F "profile=auto" \
+  -F "image=@input.png"
+
+# Tạo video qua Google Flow (3-10 giây, 360p/720p, 16:9 hoặc 9:16; tùy chọn kèm tối đa 4 ảnh tham chiếu)
 curl -X POST "http://127.0.0.1:18610/v1/videos" \
   -H "Authorization: Bearer $MUSE2API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "flow-video",
     "prompt": "Gió thổi nhẹ qua cánh đồng lúa chín lúc hoàng hôn",
+    "images": [{"url": "https://example.com/start.png"}],
     "duration": 5,
     "size": "16:9",
     "resolution": "720p",
@@ -337,14 +348,14 @@ curl -X POST "http://127.0.0.1:18610/v1/videos" \
 
 ### 5. Giới hạn tư liệu tham chiếu
 
-| Hạng mục | Giới hạn |
-|---|---|
-| Số lượng | Tối đa 10 tệp mỗi yêu cầu (tổng mọi trường) |
-| Dung lượng | Mỗi tệp tối đa 40 MiB; tổng tối đa 100 MiB |
-| Ảnh | `jpg`, `png`, `gif`, `webp`, `heic`, `heif`, `avif` |
-| Video | `mp4`, `mov`, `webm`, `3gp` (thời lượng không quá 120 giây) |
-| Âm thanh | `mp3`, `wav`, `m4a`, `ogg`, `flac`, `aac`, `opus` |
-| Tài liệu | `pdf`, `doc`, `docx` |
+| Hạng mục | Muse (`muse-*`) | Google Flow (`flow-image` / `flow-video`) |
+|---|---|---|
+| Số lượng | Tối đa 10 tệp mỗi yêu cầu (tổng mọi trường) | Tối đa **4 ảnh** mỗi yêu cầu |
+| Dung lượng | Mỗi tệp tối đa 40 MiB; tổng tối đa 100 MiB | Mỗi ảnh tối đa **20 MiB**; tổng tối đa **50 MiB** |
+| Ảnh | `jpg`, `png`, `gif`, `webp`, `heic`, `heif`, `avif` | `jpg`, `png`, `gif`, `webp`, `heic`, `heif`, `avif` |
+| Video | `mp4`, `mov`, `webm`, `3gp` (≤ 120 giây) | Không hỗ trợ (`400`) |
+| Âm thanh | `mp3`, `wav`, `m4a`, `ogg`, `flac`, `aac`, `opus` | Không hỗ trợ (`400`) |
+| Tài liệu | `pdf`, `doc`, `docx` | Không hỗ trợ (`400`) |
 
 > **Lưu ý dùng lại ảnh cục bộ**: Để chống SSRF, URL ảnh tham chiếu mặc định chỉ chấp nhận địa chỉ công khai. Nếu muốn gửi lại ảnh do chính dịch vụ vừa sinh ở `127.0.0.1`, hãy mã hóa thành Data URL (`data:image/webp;base64,...`).
 

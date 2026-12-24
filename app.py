@@ -512,9 +512,9 @@ MODELS = [
     {"id": "muse-video-2.0", "object": "model", "owned_by": "muse",
      "description": "Muse Video 2: 4 to 30s, 6 aspect ratios, native synced audio, edit and extend"},
     {"id": "flow-image", "object": "model", "owned_by": "google", "profiles": [],
-     "description": "Google Flow: one text-to-image via the host bridge (tools/flow_bridge.py)"},
+     "description": "Google Flow: one image (text-to-image or up to 4 reference images) via the host bridge (tools/flow_bridge.py)"},
     {"id": "flow-video", "object": "model", "owned_by": "google", "profiles": [],
-     "description": "Google Flow: one text-to-video (spends Flow credits) via the host bridge"},
+     "description": "Google Flow: one video (text-to-video or up to 4 reference images, spends Flow credits) via the host bridge"},
 ]
 
 # Downstream tools (Codex / Cline / other clients) pass OpenAI or Anthropic model names;
@@ -2931,17 +2931,54 @@ def _flow_profile(value: str | None) -> str | None:
     return value
 
 
+FLOW_MAX_REFERENCE_IMAGES = 4
+FLOW_MAX_REFERENCE_IMAGE_BYTES = 20 * 1024 * 1024
+FLOW_MAX_REFERENCE_TOTAL_BYTES = 50 * 1024 * 1024
+
+
+def _prepare_flow_reference_images(images: list[str]) -> list[str]:
+    """Validate reference images for Google Flow: images only, max 4, size capped, SSRF-safe."""
+    if not images:
+        return []
+    if len(images) > FLOW_MAX_REFERENCE_IMAGES:
+        raise HTTPException(
+            400, f"Google Flow supports at most {FLOW_MAX_REFERENCE_IMAGES} reference images (got {len(images)})")
+    prepared = _prepare_reference_images(images)
+    kinds = _reference_kinds(prepared)
+    unsupported = sorted({k for k in kinds if k != "image"})
+    if unsupported:
+        raise HTTPException(
+            400, f"Google Flow only supports image references (got {', '.join(unsupported)})")
+    mib = 1024 * 1024
+    total_bytes = 0
+    for idx, data_url in enumerate(prepared):
+        _, _, b64 = data_url.partition(";base64,")
+        raw_len = len(base64.b64decode(b64, validate=True))
+        if raw_len > FLOW_MAX_REFERENCE_IMAGE_BYTES:
+            raise HTTPException(
+                400, f"images[{idx}] exceeds Google Flow's {FLOW_MAX_REFERENCE_IMAGE_BYTES // mib} MiB limit")
+        total_bytes += raw_len
+        if total_bytes > FLOW_MAX_REFERENCE_TOTAL_BYTES:
+            raise HTTPException(
+                400, f"Total reference image size exceeds Google Flow's {FLOW_MAX_REFERENCE_TOTAL_BYTES // mib} MiB limit")
+    return prepared
+
+
 def _flow_generate(prompt: str, ratio: str, timeout: int, kind: str = "image",
-                   profile: str | None = None, **video) -> dict:
+                   profile: str | None = None, images: list[str] | None = None, **video) -> dict:
     """One image or video from the host's Flow bridge, saved like any other media file."""
     token = os.environ.get("FLOW_BRIDGE_TOKEN", "").strip()
     hint = "start tools/flow_bridge.py on the host and set FLOW_BRIDGE_TOKEN"
     if not token:
         raise HTTPException(503, f"Flow bridge token is missing: {hint}")
+    payload_body = {
+        "prompt": prompt, "ratio": ratio, "timeout": timeout, "kind": kind, **video,
+        **({"profile": profile} if profile else {}),
+        **({"images": images} if images else {}),
+    }
     request = urllib.request.Request(
         os.environ.get("FLOW_BRIDGE_URL") or "http://host.docker.internal:18701/generate",
-        data=json.dumps({"prompt": prompt, "ratio": ratio, "timeout": timeout, "kind": kind, **video,
-                         **({"profile": profile} if profile else {})}).encode(),
+        data=json.dumps(payload_body).encode(),
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via a proxy
     try:
@@ -2980,12 +3017,12 @@ def _flow_generate(prompt: str, ratio: str, timeout: int, kind: str = "image",
 @app.post("/v1/images/generations")
 async def images_generations(req: ImageRequest, _=Depends(auth)):
     if resolve_model(req.model) == "flow-image" and not req.async_:
-        if _image_references(req):
-            raise HTTPException(400, "flow-image does not support reference images")
+        raw_refs = _image_references(req)
+        ref_images = await asyncio.to_thread(_prepare_flow_reference_images, raw_refs) if raw_refs else []
         profile = await asyncio.to_thread(_flow_profile, req.profile)
         res = await asyncio.to_thread(
             _flow_generate, req.prompt, _flow_ratio(req), req.timeout or CFG.image_timeout,
-            profile=profile)
+            profile=profile, images=ref_images)
         return _image_response(req, res)
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _image_references(req))
@@ -3014,6 +3051,7 @@ async def images_edits(request: Request, _=Depends(auth)):
     aspect_ratio = None
     response_format = "url"
     timeout = None
+    profile = None
     ref_image_data: list[str] = []
     async_mode = False
 
@@ -3026,6 +3064,7 @@ async def images_edits(request: Request, _=Depends(auth)):
         size = form.get("size")
         aspect_ratio = form.get("aspect_ratio")
         response_format = form.get("response_format") or "url"
+        profile = form.get("profile")
         timeout_val = form.get("timeout")
         if timeout_val:
             try:
@@ -3070,6 +3109,7 @@ async def images_edits(request: Request, _=Depends(auth)):
         size = body.get("size")
         aspect_ratio = body.get("aspect_ratio")
         response_format = body.get("response_format") or "url"
+        profile = body.get("profile")
         timeout = body.get("timeout")
         for field in ("images", "reference_images", "image_urls", "character_images"):
             val = body.get(field)
@@ -3094,13 +3134,22 @@ async def images_edits(request: Request, _=Depends(auth)):
             aspect_ratio=aspect_ratio,
             response_format=response_format,
             timeout=timeout,
+            profile=profile,
             images=ref_image_data,
             **{"async": async_mode}
         )
     except ValidationError as exc:
         raise HTTPException(400, f"Invalid request parameters: {exc.errors()[0].get('msg', 'invalid')}") from exc
     if resolve_model(req_obj.model) == "flow-image":
-        raise HTTPException(400, "flow-image does not support reference images or edits")
+        if req_obj.async_:
+            raise HTTPException(400, "flow-image does not support async tasks")
+        ref_image_data = await asyncio.to_thread(
+            _prepare_flow_reference_images, ref_image_data)
+        flow_prof = await asyncio.to_thread(_flow_profile, req_obj.profile)
+        res = await asyncio.to_thread(
+            _flow_generate, req_obj.prompt, _flow_ratio(req_obj), timeout or CFG.image_timeout,
+            profile=flow_prof, images=ref_image_data)
+        return _image_response(req_obj, res)
     ref_image_data = await asyncio.to_thread(
         _prepare_reference_images, ref_image_data)
     full_prompt = build_image_prompt(req_obj, _reference_kinds(ref_image_data))
@@ -3125,11 +3174,11 @@ async def images_edits(request: Request, _=Depends(auth)):
 async def create_video(req: VideoRequest, _=Depends(auth)):
     flow = resolve_model(req.model) == "flow-video"
     if flow:
-        if _video_references(req):
-            raise HTTPException(400, "flow-video does not support reference media")
+        raw_refs = _video_references(req)
+        ref_images = await asyncio.to_thread(_prepare_flow_reference_images, raw_refs) if raw_refs else []
         video_opts = _flow_video_options(req)
         profile = await asyncio.to_thread(_flow_profile, req.profile)
-        options = {**video_opts, "profile": profile}
+        options = {**video_opts, "profile": profile, **({"images": ref_images} if ref_images else {})}
         prompt = req.prompt
     else:
         ref_images = await asyncio.to_thread(

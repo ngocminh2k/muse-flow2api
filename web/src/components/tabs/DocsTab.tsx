@@ -37,17 +37,17 @@ curl -X POST "${effectiveBase}/v1/videos" \\
 # 2. Poll result
 curl "${effectiveBase}/v1/videos/<task_id>" \\
   -H "Authorization: Bearer $MUSE2API_KEY"`,
-    flow: `# Google Flow image (sync: 16:9, 9:16, 1:1, 4:3, 3:4)
+    flow: `# Google Flow image (sync: 16:9, 9:16, 1:1, 4:3, 3:4; optional up to 4 reference images)
 curl -X POST "${effectiveBase}/v1/images/generations" \\
   -H "Authorization: Bearer $MUSE2API_KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{"model":"flow-image","prompt":"Sunrise over Ha Long Bay","size":"16:9","profile":"auto"}'
+  -d '{"model":"flow-image","prompt":"Sunrise over Ha Long Bay","size":"16:9","images":[{"url":"https://example.com/ref.png"}],"profile":"auto"}'
 
-# Google Flow video (async: 3-10s, 360p/720p, 16:9 or 9:16)
+# Google Flow video (async: 3-10s, 360p/720p, 16:9 or 9:16; optional up to 4 reference images)
 curl -X POST "${effectiveBase}/v1/videos" \\
   -H "Authorization: Bearer $MUSE2API_KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{"model":"flow-video","prompt":"Ocean waves at golden hour","duration":5,"size":"16:9","resolution":"720p","profile":"auto"}'
+  -d '{"model":"flow-video","prompt":"Ocean waves at golden hour","duration":5,"size":"16:9","resolution":"720p","images":[{"url":"https://example.com/ref.png"}],"profile":"auto"}'
 
 # Poll & download MP4
 curl "${effectiveBase}/v1/videos/<task_id>" -H "Authorization: Bearer $MUSE2API_KEY"
@@ -135,13 +135,13 @@ print(img.data[0].url)`,
                 <TableRow>
                   <TableCell className="font-mono font-medium whitespace-nowrap">flow-image</TableCell>
                   <TableCell className="font-mono text-[11px] text-muted-foreground">
-                    POST /v1/images/generations (sync, profile)
+                    POST /v1/images/generations, /v1/images/edits (sync, up to 4 ref images, profile)
                   </TableCell>
                 </TableRow>
                 <TableRow>
                   <TableCell className="font-mono font-medium whitespace-nowrap">flow-video</TableCell>
                   <TableCell className="font-mono text-[11px] text-muted-foreground">
-                    POST /v1/videos, GET /v1/videos/{"{id}"} (+ /content)
+                    POST /v1/videos, GET /v1/videos/{"{id}"} (+ /content, up to 4 ref images)
                   </TableCell>
                 </TableRow>
               </TableBody>

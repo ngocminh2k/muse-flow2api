@@ -87,9 +87,13 @@ interface PollResponse {
 const MAX_REFS = 10
 const MAX_REF_BYTES = 40 * 1024 * 1024
 const MAX_REF_TOTAL_BYTES = 100 * 1024 * 1024
+const FLOW_MAX_REFS = 4
+const FLOW_MAX_REF_BYTES = 20 * 1024 * 1024
+const FLOW_MAX_REF_TOTAL_BYTES = 50 * 1024 * 1024
 
 const REF_ACCEPT =
   "image/*,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,audio/mpeg,audio/wav,audio/mp4,audio/ogg,audio/flac,audio/aac,.mp3,.wav,.m4a,.ogg,.flac,.aac,application/pdf,.pdf"
+const FLOW_REF_ACCEPT = "image/*,.png,.jpg,.jpeg,.webp,.gif,.heic,.heif,.avif"
 
 const VIDEO_RATIOS = [
   { val: "16:9", box: "w-6 h-3.5" },
@@ -264,6 +268,9 @@ export function PlaygroundTab({
   const [flowProfile, setFlowProfile] = useState("auto")
   const [flowProfiles, setFlowProfiles] = useState<string[]>([])
   const [minDur, maxDur] = isFlowVideo ? [3, 10] : [4, 30]
+  const curMaxRefs = isFlow ? FLOW_MAX_REFS : MAX_REFS
+  const curMaxRefBytes = isFlow ? FLOW_MAX_REF_BYTES : MAX_REF_BYTES
+  const curMaxRefTotalBytes = isFlow ? FLOW_MAX_REF_TOTAL_BYTES : MAX_REF_TOTAL_BYTES
 
   const pickRatio = (v: string) => (isFlowVideo ? setFlow((f) => ({ ...f, ratio: v })) : setRatio(v))
   const pickDuration = (v: string) => (isFlowVideo ? setFlow((f) => ({ ...f, duration: v })) : setDuration(v))
@@ -271,6 +278,12 @@ export function PlaygroundTab({
   const pickEngine = (v: Engine) => {
     if (v === "flow") {
       setFlow({ ratio: ratio === "9:16" ? "9:16" : "16:9", duration: "5", resolution: "360p" })
+      setUrlKind("image")
+      const filtered = refs.filter((r) => r.kind === "image").slice(0, FLOW_MAX_REFS)
+      if (filtered.length !== refs.length) {
+        setRefs(filtered)
+        toast.info(tr("studio_toast_flow_refs_trimmed", { n: FLOW_MAX_REFS }))
+      }
     }
     setEngine(v)
   }
@@ -372,7 +385,7 @@ export function PlaygroundTab({
 
   const readFiles = (files: FileList | null) => {
     if (!files || !files.length) return
-    let slots = Math.max(0, MAX_REFS - refs.length)
+    let slots = Math.max(0, curMaxRefs - refs.length)
     let totalBytes = refs.reduce((sum, item) => sum + item.bytes, 0)
     let warnedLimit = false
     let warnedTotal = false
@@ -380,27 +393,27 @@ export function PlaygroundTab({
 
     Array.from(files).forEach((file) => {
       const kind = detectRefKindFromMimeOrName(file.type, file.name)
-      if (!kind) {
+      if (!kind || (isFlow && kind !== "image")) {
         if (!warnedType) {
-          toast.error(tr("studio_toast_ref_type"))
+          toast.error(tr(isFlow ? "studio_toast_flow_image_only" : "studio_toast_ref_type"))
           warnedType = true
         }
         return
       }
-      if (file.size > MAX_REF_BYTES) {
-        toast.error(tr("studio_toast_ref_size"))
+      if (file.size > curMaxRefBytes) {
+        toast.error(tr(isFlow ? "studio_toast_flow_ref_size" : "studio_toast_ref_size"))
         return
       }
       if (slots <= 0) {
         if (!warnedLimit) {
-          toast.error(tr("studio_toast_ref_limit", { n: MAX_REFS }))
+          toast.error(tr("studio_toast_ref_limit", { n: curMaxRefs }))
           warnedLimit = true
         }
         return
       }
-      if (totalBytes + file.size > MAX_REF_TOTAL_BYTES) {
+      if (totalBytes + file.size > curMaxRefTotalBytes) {
         if (!warnedTotal) {
-          toast.error(tr("studio_toast_ref_total"))
+          toast.error(tr(isFlow ? "studio_toast_flow_ref_total" : "studio_toast_ref_total"))
           warnedTotal = true
         }
         return
@@ -413,7 +426,7 @@ export function PlaygroundTab({
           const dataUrl = reader.result
           setRefs((prev) => {
             const curBytes = prev.reduce((sum, item) => sum + item.bytes, 0)
-            if (prev.length >= MAX_REFS || curBytes + file.size > MAX_REF_TOTAL_BYTES) return prev
+            if (prev.length >= curMaxRefs || curBytes + file.size > curMaxRefTotalBytes) return prev
             return [
               ...prev,
               {
@@ -439,11 +452,15 @@ export function PlaygroundTab({
       toast.error(tr("studio_url_invalid"))
       return
     }
-    if (refs.length >= MAX_REFS) {
-      toast.error(tr("studio_toast_ref_limit", { n: MAX_REFS }))
+    if (refs.length >= curMaxRefs) {
+      toast.error(tr("studio_toast_ref_limit", { n: curMaxRefs }))
       return
     }
-    const guessed = detectRefKindFromMimeOrName("", clean) || urlKind
+    const guessed = detectRefKindFromMimeOrName("", clean) || (isFlow ? "image" : urlKind)
+    if (isFlow && guessed !== "image") {
+      toast.error(tr("studio_toast_flow_image_only"))
+      return
+    }
     const label = clean.split("/").pop()?.split("?", 1)[0] || clean
     setRefs((prev) => [
       ...prev,
@@ -488,8 +505,10 @@ export function PlaygroundTab({
         },
       ])
       setMode(targetMode)
-      // Flow takes no reference media, so using one as a ref goes back to Muse.
-      setEngine("muse")
+      // Flow supports reference images (both image & video modes), but not reference videos.
+      if (refKind !== "image") {
+        setEngine("muse")
+      }
       if (targetMode === "video" && nextVideoMode) {
         setVideoMode(nextVideoMode)
       }
@@ -531,11 +550,11 @@ export function PlaygroundTab({
 
     const t0 = Date.now()
     const runMode = mode
-    const sentRefs = isFlow ? [] : refs
+    const sentRefs = isFlow ? refs.filter((r) => r.kind === "image").slice(0, FLOW_MAX_REFS) : refs
     const imagesPayload = sentRefs.filter((r) => r.kind === "image").map((r) => ({ url: r.url }))
-    const videosPayload = sentRefs.filter((r) => r.kind === "video").map((r) => ({ url: r.url }))
-    const audiosPayload = sentRefs.filter((r) => r.kind === "audio").map((r) => ({ url: r.url }))
-    const filesPayload = sentRefs.filter((r) => r.kind === "document").map((r) => ({ url: r.url }))
+    const videosPayload = isFlow ? [] : sentRefs.filter((r) => r.kind === "video").map((r) => ({ url: r.url }))
+    const audiosPayload = isFlow ? [] : sentRefs.filter((r) => r.kind === "audio").map((r) => ({ url: r.url }))
+    const filesPayload = isFlow ? [] : sentRefs.filter((r) => r.kind === "document").map((r) => ({ url: r.url }))
 
     const parsedTimeout = timeoutSec.trim()
       ? Math.max(10, Math.min(600, Math.round(Number(timeoutSec))))
@@ -856,15 +875,14 @@ export function PlaygroundTab({
                 </div>
               )}
 
-              {/* Multimodal Reference Media Dropzone (Image, Video, Audio, PDF + Remote URL) */}
-              {!isFlow && (
-                <div className="space-y-2">
+              {/* Multimodal Reference Media Dropzone (Muse: Image/Video/Audio/PDF; Flow: Images only, up to 4) */}
+              <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
                       <Label>{tr("label_refs")}</Label>
                       {refs.length > 0 && (
                         <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                          {`${refs.length}/${MAX_REFS}`}
+                          {`${refs.length}/${curMaxRefs}`}
                         </span>
                       )}
                     </div>
@@ -893,17 +911,19 @@ export function PlaygroundTab({
 
                   {urlOpen && (
                     <div className="flex items-center gap-1.5" data-testid="studio-url-bar">
-                      <Select value={urlKind} onValueChange={(v) => setUrlKind(v as RefKind)}>
-                        <SelectTrigger size="sm" className="h-8 w-[88px] shrink-0 text-xs">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="image">{tr("studio_ref_kind_image")}</SelectItem>
-                          <SelectItem value="video">{tr("studio_ref_kind_video")}</SelectItem>
-                          <SelectItem value="audio">{tr("studio_ref_kind_audio")}</SelectItem>
-                          <SelectItem value="document">{tr("studio_ref_kind_doc")}</SelectItem>
-                        </SelectContent>
-                      </Select>
+                      {!isFlow && (
+                        <Select value={urlKind} onValueChange={(v) => setUrlKind(v as RefKind)}>
+                          <SelectTrigger size="sm" className="h-8 w-[88px] shrink-0 text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="image">{tr("studio_ref_kind_image")}</SelectItem>
+                            <SelectItem value="video">{tr("studio_ref_kind_video")}</SelectItem>
+                            <SelectItem value="audio">{tr("studio_ref_kind_audio")}</SelectItem>
+                            <SelectItem value="document">{tr("studio_ref_kind_doc")}</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      )}
                       <Input
                         value={urlInput}
                         onChange={(e) => setUrlInput(e.target.value)}
@@ -913,7 +933,7 @@ export function PlaygroundTab({
                             handleAddRemoteUrl()
                           }
                         }}
-                        placeholder={tr("studio_url_placeholder")}
+                        placeholder={tr(isFlow ? "studio_url_placeholder_flow" : "studio_url_placeholder")}
                         className="h-8 text-xs font-mono"
                         data-testid="studio-url-input"
                       />
@@ -952,7 +972,7 @@ export function PlaygroundTab({
                     <input
                       ref={fileInputRef}
                       type="file"
-                      accept={REF_ACCEPT}
+                      accept={isFlow ? FLOW_REF_ACCEPT : REF_ACCEPT}
                       multiple
                       className="hidden"
                       data-testid="studio-ref-file-input"
@@ -967,14 +987,14 @@ export function PlaygroundTab({
                     <div className="min-w-0">
                       <div className="text-xs font-medium leading-tight">{tr("studio_drop_title")}</div>
                       <div className="text-[11px] text-muted-foreground leading-snug">
-                        {tr("studio_drop_sub", { n: MAX_REFS })}
+                        {tr(isFlow ? "studio_drop_sub_flow" : "studio_drop_sub", { n: curMaxRefs })}
                       </div>
                     </div>
                   </div>
 
                   {taggedRefs.length > 0 && (
                     <div className="flex flex-wrap gap-2 pt-0.5" data-testid="studio-ref-list">
-                      {taggedRefs.map(({ item, fullTag, shortTag }) => (
+                      {taggedRefs.map(({ item, num, fullTag, shortTag }) => (
                         <div
                           key={item.id}
                           title={item.name}
@@ -1005,12 +1025,12 @@ export function PlaygroundTab({
                           )}
                           <button
                             type="button"
-                            disabled={!fullTag}
-                            onClick={() => insertTag(fullTag)}
-                            title={fullTag || item.name}
-                            className="absolute bottom-0.5 left-0.5 rounded bg-black/80 px-1 py-0.2 font-mono text-[9px] text-zinc-100 hover:bg-primary hover:text-primary-foreground cursor-pointer disabled:cursor-default"
+                            disabled={isFlow || !fullTag}
+                            onClick={() => !isFlow && insertTag(fullTag)}
+                            title={isFlow ? item.name : fullTag || item.name}
+                            className="absolute bottom-0.5 left-0.5 rounded bg-black/80 px-1 py-0.2 font-mono text-[9px] text-zinc-100 hover:bg-primary hover:text-primary-foreground cursor-pointer disabled:cursor-default disabled:hover:bg-black/80 disabled:hover:text-zinc-100"
                           >
-                            {shortTag}
+                            {isFlow ? `#${num}` : shortTag}
                           </button>
                           <button
                             type="button"
@@ -1025,7 +1045,6 @@ export function PlaygroundTab({
                     </div>
                   )}
                 </div>
-              )}
 
               {/* Advanced API Options (Model, Resolution, Response Format, Timeout, Extra) */}
               <div className="rounded-lg border bg-muted/20">

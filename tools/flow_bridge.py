@@ -6,6 +6,7 @@ Self-check (no network):                  python tools/flow_bridge.py --selftest
 from __future__ import annotations
 
 import base64
+import binascii
 import hmac
 import json
 import os
@@ -18,6 +19,7 @@ import threading
 import time
 import unicodedata
 import uuid
+from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -25,7 +27,19 @@ HOST, PORT = "127.0.0.1", 18701
 RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4")
 VIDEO_RATIOS = ("16:9", "9:16")
 MAX_PROMPT = 4000
-MAX_BODY = 64 * 1024
+MAX_REF_IMAGES = 4
+MAX_REF_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_REF_TOTAL_BYTES = 50 * 1024 * 1024
+MAX_BODY = 80 * 1024 * 1024
+REF_IMAGE_MIMES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/avif": ".avif",
+}
 DEFAULT_PROFILES = "flow_01,flow_02,flow_03"
 DEFAULT_MAX_CONCURRENCY = 4
 DEFAULT_MAX_PER_PROFILE = 2
@@ -68,6 +82,34 @@ try {
     if (new URL(await page.url()).hostname === "accounts.google.com")
       fail("not_signed_in", "not signed in to Google");
     fail("no_access", "no access to Google Flow (the composer never appeared)");
+  }
+  if (REF_FILES.length > 0) {
+    const uploadBtn = 'loc=css:button.add-ingredient-button';
+    try {
+      await page.waitForSelector(uploadBtn, { timeout: 10000 });
+    } catch {
+      fail("error", "Flow composer upload button not found");
+    }
+    const chooserPromise = page.waitForFileChooser({ timeout: 15000 });
+    await page.click(uploadBtn);
+    const chooser = await chooserPromise;
+    const uploadReceipt = await chooser.setFiles(REF_FILES);
+    if (uploadReceipt && uploadReceipt.dialog) {
+      await page.acceptDialog().catch(() => {});
+    }
+    try {
+      await page.waitForFunction((expected) => {
+        const chips = [...document.querySelectorAll("flow-static-image-chip img.chip-image")];
+        if (chips.length < expected) return false;
+        if (!chips.every((img) => img.complete && img.naturalWidth > 0)) return false;
+        const bar = document.querySelector("flow-ingredient-bar");
+        if (bar && bar.querySelector('mat-spinner, mat-progress-spinner, [role="progressbar"]')) return false;
+        return true;
+      }, REF_FILES.length, { timeout: 30000 });
+    } catch {
+      fail("error", "Timed out waiting for reference images to attach in Flow");
+    }
+    await sleep(500);
   }
   await page.click(box);
   await page.keyboard.insertText(TEXT);
@@ -124,16 +166,23 @@ try {
     await sleep(3000);
     return await playerSrc();
   };
-  const findImage = () => {
+  const findImage = (allowLooseRatio = false) => {
     const [w, h] = RATIO.split(":").map(Number);
-    return page.evaluate(({ before, want }) => {
+    return page.evaluate(({ before, want, hasRefs, allowLooseRatio }) => {
       if (!location.pathname.includes("/project/")) return null;
-      const hit = [...document.images].find((i) =>
+      const matchesAsb = (i) =>
         i.complete && i.naturalWidth > 300 &&
-        i.src.startsWith("https://flow.google.com/asb/") && !before.includes(i.src) &&
-        Math.abs(i.naturalWidth / i.naturalHeight / want - 1) < 0.08);
+        i.src.startsWith("https://flow.google.com/asb/") && !before.includes(i.src);
+      const matchesRatio = (i) => Math.abs(i.naturalWidth / i.naturalHeight / want - 1) < 0.08;
+      // Assistant A2UI message renderer only holds generated output, never user-uploaded refs.
+      const a2uiImgs = [...document.querySelectorAll("flow-a2ui-message-renderer img")];
+      const a2uiHit = a2uiImgs.find((i) => matchesAsb(i) && matchesRatio(i)) ||
+        (allowLooseRatio ? a2uiImgs.find((i) => matchesAsb(i)) : null);
+      if (a2uiHit) return a2uiHit.src;
+      if (hasRefs) return null;
+      const hit = [...document.images].find((i) => matchesAsb(i) && matchesRatio(i));
       return hit ? hit.src : null;
-    }, { before, want: w / h });
+    }, { before, want: w / h, hasRefs: REF_FILES.length > 0, allowLooseRatio });
   };
   const waitForMedia = async () => {
     while (Date.now() < deadline) {
@@ -156,11 +205,15 @@ try {
         await page.click(`loc=role:radio[name="${state.vi ? "Phê duyệt" : "Approve"}"]`);
         continue;
       }
-      const src = await (KIND === "video" ? findVideo() : findImage());
+      const src = await (KIND === "video" ? findVideo() : findImage(false));
       if (src) return src;
       if (!state.idle) { idleSince = null; continue; }
       idleSince ??= Date.now();
       if (Date.now() - idleSince < grace || state.thumbnail) continue;
+      if (KIND === "image" && REF_FILES.length > 0) {
+        const loose = await findImage(true);
+        if (loose) return loose;
+      }
       // Once approved (or a tile exists) a render takes minutes: idle alone proves nothing.
       if (!approved && !state.tiles) {
         if (state.reply) fail("declined", "Flow did not start a generation");
@@ -379,17 +432,59 @@ def build_text(prompt: str, ratio: str, kind: str, duration: int | None, resolut
     return f"Tạo đúng 1 hình ảnh: {prompt}, tỉ lệ {ratio}"
 
 
+def parse_images(raw: object) -> tuple[tuple[bytes, str], ...]:
+    """Validate optional base64 image data URLs -> immutable tuple of (decoded_bytes, ext)."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("images must be a list of image data URLs")
+    if len(raw) > MAX_REF_IMAGES:
+        raise ValueError(f"images supports at most {MAX_REF_IMAGES} reference images")
+    parsed: list[tuple[bytes, str]] = []
+    total_bytes = 0
+    mib = 1024 * 1024
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str):
+            raise ValueError(f"images[{idx}] must be an image data URL string")
+        head, sep, b64 = item.partition(";base64,")
+        if not sep or not head.startswith("data:"):
+            raise ValueError(f"images[{idx}] must be a base64 image data URL")
+        mime = head[5:].strip().lower()
+        ext = REF_IMAGE_MIMES.get(mime)
+        if not ext:
+            raise ValueError(f"images[{idx}] unsupported image MIME type: {mime or 'empty'}")
+        try:
+            decoded = base64.b64decode(b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"images[{idx}] invalid base64 payload") from exc
+        if not decoded:
+            raise ValueError(f"images[{idx}] image data is empty")
+        if len(decoded) > MAX_REF_IMAGE_BYTES:
+            raise ValueError(f"images[{idx}] exceeds {MAX_REF_IMAGE_BYTES // mib} MiB limit")
+        total_bytes += len(decoded)
+        if total_bytes > MAX_REF_TOTAL_BYTES:
+            raise ValueError(f"total reference image size exceeds {MAX_REF_TOTAL_BYTES // mib} MiB limit")
+        parsed.append((decoded, ext))
+    return tuple(parsed)
+
+
 def generate(prompt: str, ratio: str, timeout: int, kind: str, duration: int | None,
-             resolution: str | None, profile: str) -> tuple[int, dict, str]:
+             resolution: str | None, profile: str,
+             images: Sequence[tuple[bytes, str]] = ()) -> tuple[int, dict, str]:
     """One attempt on one profile: (HTTP status, body, outcome code)."""
     space = f"flow-{kind}-{uuid.uuid4().hex}"
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         out = Path(tmp, "media.bin")
         meta = Path(tmp, "media.bin.json")
+        ref_files: list[str] = []
+        for idx, (img_bytes, ext) in enumerate(images):
+            ref_path = Path(tmp, f"ref-{idx}{ext}")
+            ref_path.write_bytes(img_bytes)
+            ref_files.append(ref_path.as_posix())
         try:
             output = run_ego(build_script(SCRIPT, TEXT=build_text(prompt, ratio, kind, duration, resolution),
                                           RATIO=ratio, TIMEOUT=timeout, SPACE=space, OUT=out.as_posix(),
-                                          KIND=kind, PROFILE=profile), tmp,
+                                          KIND=kind, PROFILE=profile, REF_FILES=ref_files), tmp,
                              timeout + (240 if kind == "video" else 60))  # video: extra download
             if not meta.is_file():
                 raise RuntimeError("ego-browser produced no result: " + output[-400:])
@@ -480,7 +575,8 @@ class FlowPool:
 
 
 def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | None,
-            resolution: str | None, profile: str | None, attempt=generate,
+            resolution: str | None, profile: str | None,
+            images: Sequence[tuple[bytes, str]] = (), attempt=generate,
             pool: FlowPool | None = None, allowed: list[str] | None = None) -> tuple[int, dict]:
     """An explicit profile is tried alone; Auto spreads across least-loaded profiles and fails over on SWITCH."""
     names = [profile] if profile else (list(allowed) if allowed is not None else selected_profiles())
@@ -507,7 +603,9 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
         try:
             left = max(30, int(deadline - time.monotonic()))
             try:
-                status, body, code = attempt(prompt, ratio, left, kind, duration, resolution, name)
+                status, body, code = attempt(
+                    prompt, ratio, left, kind, duration, resolution, name,
+                    **({"images": images} if images else {}))
             except Exception as exc:  # noqa: BLE001
                 status, body, code = 502, {"error": str(exc)}, "error"
         finally:
@@ -521,7 +619,9 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
     return status, {**body, **({"profile": last_name} if last_name is not None else {})}
 
 
-def parse_job(data: object, allowed: list[str] | None = None) -> tuple[str, str, int, str, int | None, str | None, str | None]:
+def parse_job(data: object, allowed: list[str] | None = None) -> tuple[
+    str, str, int, str, int | None, str | None, str | None, tuple[tuple[bytes, str], ...]
+]:
     if not isinstance(data, dict):
         raise ValueError("body must be a JSON object")
     prompt, ratio, timeout = data.get("prompt"), data.get("ratio"), data.get("timeout", 240)
@@ -550,7 +650,8 @@ def parse_job(data: object, allowed: list[str] | None = None) -> tuple[str, str,
         profile = None
     elif profile not in usable:
         raise ValueError("profile must be auto or one of " + ", ".join(usable))
-    return prompt, ratio, min(600, max(30, timeout)), kind, duration, resolution, profile
+    images = parse_images(data.get("images"))
+    return prompt, ratio, min(600, max(30, timeout)), kind, duration, resolution, profile, images
 
 
 def load_env(name: str) -> str:
@@ -648,8 +749,38 @@ def selftest() -> None:
     first, rest = script.split("\n", 1)
     assert rest == "// body\n" and first.isascii()
     assert json.loads(first.removeprefix("const PROMPT = ").removesuffix(";")) == hostile
-    assert parse_job({"prompt": "x", "ratio": "1:1", "timeout": 5}) == ("x", "1:1", 30, "image", None, None, None)
-    assert parse_job({"prompt": "x", "ratio": "9:16", "kind": "video"}) == ("x", "9:16", 240, "video", 5, "720p", None)
+    assert parse_job({"prompt": "x", "ratio": "1:1", "timeout": 5}) == ("x", "1:1", 30, "image", None, None, None, ())
+    assert parse_job({"prompt": "x", "ratio": "9:16", "kind": "video"}) == ("x", "9:16", 240, "video", 5, "720p", None, ())
+    png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()
+    jpg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0fake").decode()
+    parsed_refs = parse_job({
+        "prompt": "x", "ratio": "1:1",
+        "images": [f"data:image/png;base64,{png_b64}", f"data:image/jpeg;base64,{jpg_b64}"],
+    })[7]
+    assert parsed_refs == ((b"\x89PNG\r\n\x1a\nfake", ".png"), (b"\xff\xd8\xff\xe0fake", ".jpg"))
+    for mime, ext in REF_IMAGE_MIMES.items():
+        assert parse_images([f"data:{mime};base64,{png_b64}"]) == ((b"\x89PNG\r\n\x1a\nfake", ext),), mime
+    assert len(parse_images([f"data:image/png;base64,{png_b64}"] * MAX_REF_IMAGES)) == MAX_REF_IMAGES
+    for bad_imgs in (
+        f"data:image/png;base64,{png_b64}",  # not a list
+        123,
+        [123],
+        ["https://example.com/a.png"],
+        ["data:image/png,notbase64"],
+        ["data:video/mp4;base64," + png_b64],
+        ["data:application/pdf;base64," + png_b64],
+        ["data:image/svg+xml;base64," + png_b64],
+        ["data:image/png;base64,!!!not-base64!!!"],
+        ["data:image/png;base64,"],
+        [f"data:image/png;base64,{png_b64}"] * (MAX_REF_IMAGES + 1),
+        ["data:image/png;base64," + base64.b64encode(b"x" * (MAX_REF_IMAGE_BYTES + 1)).decode()],
+        ["data:image/png;base64," + base64.b64encode(b"x" * (18 * 1024 * 1024)).decode()] * 3,  # 54 MiB > 50 MiB total
+    ):
+        try:
+            parse_job({"prompt": "x", "ratio": "1:1", "images": bad_imgs})
+        except ValueError:
+            continue
+        raise AssertionError(f"Expected ValueError for bad images: {type(bad_imgs)}")
     video = {"prompt": "x", "ratio": "16:9", "kind": "video"}
     assert parse_job({**video, "duration": 10, "resolution": "360p"})[4:6] == (10, "360p")
     for bad in ({"prompt": " ", "ratio": "1:1"}, {"prompt": "x", "ratio": "2:1"}, [],
@@ -808,6 +939,35 @@ def selftest() -> None:
     release_first.set()
     t1.join(5)
     t2.join(5)
+    # Reference image temp file writing & REF_FILES injection in generate().
+    captured_refs: list[tuple[list[str], list[bytes]]] = []
+
+    def fake_ego_refs(script, workdir, timeout):
+        if "const OUT" in script:
+            for line in script.splitlines():
+                if line.startswith("const REF_FILES = "):
+                    paths = json.loads(line.removeprefix("const REF_FILES = ").removesuffix(";"))
+                    captured_refs.append((paths, [Path(p).read_bytes() for p in paths]))
+                    break
+            Path(workdir, "media.bin").write_bytes(b"out-image")
+            Path(workdir, "media.bin.json").write_text(json.dumps({"mime": "image/png"}), encoding="utf-8")
+        return ""
+
+    globals()["run_ego"] = fake_ego_refs
+    try:
+        st, body, outcome = generate(
+            "edit this", "16:9", 30, "image", None, None, "a",
+            images=((b"ref-one", ".png"), (b"ref-two", ".jpg")),
+        )
+        assert st == 200 and outcome == "ok" and body["mime"] == "image/png"
+        assert len(captured_refs) == 1
+        paths, contents = captured_refs[0]
+        assert len(paths) == 2 and paths[0].endswith("/ref-0.png") and paths[1].endswith("/ref-1.jpg")
+        assert contents == [b"ref-one", b"ref-two"]
+        assert all(not Path(p).exists() for p in paths)  # temp dir cleaned up
+    finally:
+        globals()["run_ego"] = real
+
     assert order == ["first-start", "first-end", "second"], order
     assert all(s == 200 for s, _ in q_results), q_results
     print("selftest OK")

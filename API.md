@@ -17,8 +17,8 @@ Tài liệu tham chiếu đầy đủ để tích hợp **Muse.ai** (`muse-spark
 
 | Model ID | Nguồn | Endpoint | Kiểu trả về | Ghi chú chính |
 |---|---|---|---|---|
-| `flow-image` | Google Flow | `POST /v1/images/generations` | **Sync** (trả ảnh trực tiếp) | Tỉ lệ `16:9`, `9:16`, `1:1`, `4:3`, `3:4`. Không hỗ trợ `async` và ảnh tham chiếu. |
-| `flow-video` | Google Flow | `POST /v1/videos` → poll `GET /v1/videos/{id}` | **Async** (task polling) | `3–10` giây (mặc định `5`), `360p`/`720p`, `16:9`/`9:16`. Tiêu thụ Flow credits. Không hỗ trợ media tham chiếu. |
+| `flow-image` | Google Flow | `POST /v1/images/generations`, `POST /v1/images/edits` | **Sync** (trả ảnh trực tiếp) | Tỉ lệ `16:9`, `9:16`, `1:1`, `4:3`, `3:4`. Hỗ trợ tối đa **4 ảnh tham chiếu** (chỉ ảnh, tối đa 20 MiB/ảnh, tổng 50 MiB). Không hỗ trợ `async`. |
+| `flow-video` | Google Flow | `POST /v1/videos` → poll `GET /v1/videos/{id}` | **Async** (task polling) | `3–10` giây (mặc định `5`), `360p`/`720p`, `16:9`/`9:16`. Tiêu thụ Flow credits. Hỗ trợ tối đa **4 ảnh tham chiếu** (chỉ ảnh, không nhận video/audio/PDF). |
 | `muse-image` / `muse-image-2.0` | Muse.ai | `POST /v1/images/generations`, `/v1/images/edits`, `/v1/images/tasks` | Sync hoặc Async | Hỗ trợ tới 10 tư liệu tham chiếu. |
 | `muse-video` / `muse-video-2.0` | Muse.ai | `POST /v1/videos` → poll `GET /v1/videos/{id}` | **Async** (task polling) | `4–30` giây, 6 tỉ lệ (`21:9`, `16:9`, `4:3`, `1:1`, `3:4`, `9:16`), có âm thanh, hỗ trợ `@Image1`/`@Video1`/`@Audio1` và `video_mode`. |
 | `muse-spark` | Muse.ai | `POST /v1/chat/completions`, `/v1/responses`, `/v1/messages` | Sync hoặc SSE Stream | Chấp nhận các bí danh OpenAI/Anthropic (`gpt-4o`, `claude-sonnet-4`, `gemini-2.5-pro`, ...). |
@@ -31,7 +31,7 @@ Tài liệu tham chiếu đầy đủ để tích hợp **Muse.ai** (`muse-spark
 | `GET` | `/readyz` | Trạng thái tài khoản Muse, hàng đợi, Rust worker |
 | `GET` | `/v1/models` | Danh sách model và danh sách Flow `profiles` đang bật |
 | `POST` | `/v1/images/generations` | Tạo ảnh (`flow-image`, `muse-image`, `muse-image-2.0`) |
-| `POST` | `/v1/images/edits` | Sửa ảnh / image-to-image (chỉ `muse-image*`) |
+| `POST` | `/v1/images/edits` | Sửa ảnh / image-to-image (`flow-image` và `muse-image*`, hỗ trợ multipart và JSON) |
 | `POST` | `/v1/images/tasks` | Tạo tác vụ ảnh bất đồng bộ (chỉ `muse-image*`, hỗ trợ `Idempotency-Key`) |
 | `GET` | `/v1/images/tasks/{task_id}` | Tra cứu trạng thái tác vụ ảnh |
 | `GET` | `/v1/images/tasks/{task_id}/content` | Tải trực tiếp file ảnh thành phẩm |
@@ -107,7 +107,7 @@ Cần xác thực. Với hai model Google Flow (`flow-image`, `flow-video`), ser
 | `timeout` | `int \| null` | `240` | Thời gian chờ tối đa (giây, từ `10` đến `600`). |
 | `profile` | `string \| null` | `null` (`"auto"`) | **Chỉ dùng cho `flow-image`**. `"auto"` / bỏ trống để tự chọn & tự đổi profile khi hết tín dụng/chưa đăng nhập; hoặc truyền đúng tên một profile đang bật (lấy từ `GET /v1/models`). |
 | `async` | `bool` | `false` | **Chỉ dùng cho `muse-image*`**. Nếu `true`, trả HTTP `202` kèm `task_id` để poll tại `/v1/images/tasks/{id}`. `flow-image` trả `400`. |
-| `images` | `array \| null` | `null` | **Chỉ dùng cho `muse-image*`**. Danh sách URL công khai hoặc Data URL (`data:image/...;base64,...`) làm ảnh tham chiếu (bí danh: `reference_images`, `image_urls`, `character_images`). `flow-image` trả `400`. |
+| `images` | `array \| null` | `null` | Danh sách URL công khai hoặc Data URL (`data:image/...;base64,...`) làm ảnh tham chiếu (bí danh: `reference_images`, `image_urls`, `character_images`). `muse-image*` nhận tối đa 10 tư liệu; `flow-image` nhận tối đa **4 ảnh** (`png`/`jpeg`/`webp`/`gif`/`heic`/`heif`/`avif`, 20 MiB/ảnh, tổng 50 MiB; trả `400` nếu kèm video/audio/PDF). |
 | `extra` | `string \| null` | `null` | Ghi chú bổ sung cho prompt (chỉ `muse-image*`). |
 
 #### Response (`200 OK` — Sync)
@@ -130,8 +130,20 @@ Khi `response_format: "url"`:
 ```
 *(Trường `profile` chỉ có mặt khi dùng `flow-image`. Nếu `response_format: "b64_json"`, trường `url` được thay bằng `b64_json`.)*
 
-### `POST /v1/images/edits` (Chỉ Muse)
-Chấp nhận cả `multipart/form-data` (trường file `image`, có thể lặp nhiều lần) lẫn `application/json`. Trả cùng cấu trúc JSON như `/v1/images/generations`. Không hỗ trợ `flow-image` (`400`).
+### `POST /v1/images/edits` (Muse & Google Flow)
+Chấp nhận cả `multipart/form-data` (trường file `image` / `image[]`, có thể lặp nhiều lần; với `flow-image` có thể truyền thêm trường `profile`) lẫn `application/json`. Trả cùng cấu trúc JSON như `/v1/images/generations`.
+- Với `model: "flow-image"`: chỉ nhận ảnh tham chiếu (tối đa **4 ảnh**, 20 MiB/ảnh, tổng 50 MiB; không hỗ trợ `async: true`, không nhận video/audio/PDF).
+
+```bash
+# Sửa ảnh qua Google Flow bằng multipart/form-data
+curl -X POST "http://127.0.0.1:18610/v1/images/edits" \
+  -H "Authorization: Bearer $MUSE2API_KEY" \
+  -F "model=flow-image" \
+  -F "prompt=Đổi bối cảnh sang bãi biển lúc hoàng hôn, giữ nguyên nhân vật" \
+  -F "size=16:9" \
+  -F "profile=auto" \
+  -F "image=@portrait.png"
+```
 
 ### Tác vụ ảnh bất đồng bộ (Chỉ Muse)
 - `POST /v1/images/tasks` (hỗ trợ header `Idempotency-Key` tối đa 256 ký tự) → trả `202 Accepted` với `{"id": "...", "task_id": "...", "object": "image.task", "status": "queued", "progress": 0, "created_at": ...}`.
@@ -158,7 +170,7 @@ Cả **`flow-video`** lẫn **`muse-video` / `muse-video-2.0`** đều chạy th
 | `resolution` | `string \| null` | `"360p"` hoặc `"720p"` (mặc định `"720p"`) | Mặc định 720p |
 | `profile` | `string \| null` | `"auto"` / bỏ trống hoặc tên profile đang bật | Bỏ qua |
 | `timeout` | `int \| null` | `10–600` giây (mặc định `600`) | `10–600` giây (mặc định `600`) |
-| `images` / `videos` / `audios` / `files` | `array \| null` | **Không hỗ trợ** (trả `400`) | Hỗ trợ tối đa 10 tư liệu (40 MiB/file, tổng 100 MiB) |
+| `images` / `videos` / `audios` / `files` | `array \| null` | Hỗ trợ tối đa **4 ảnh tham chiếu** qua `images` (`png`/`jpeg`/`webp`/`gif`/`heic`/`heif`/`avif`, 20 MiB/ảnh, tổng 50 MiB). Video/audio/tài liệu trả `400`. | Hỗ trợ tối đa 10 tư liệu (40 MiB/file, tổng 100 MiB) |
 | `video_mode` | `string \| null` | Không dùng | `"edit"` hoặc `"extend"` |
 
 #### Response (`200 OK`)
@@ -271,17 +283,25 @@ API_KEY = "m2a_your_key_here"
 HEADERS = {"Authorization": f"Bearer {API_KEY}"}
 
 
-def generate_flow_image(prompt: str, size: str = "16:9", profile: str = "auto") -> str:
+def generate_flow_image(
+    prompt: str,
+    size: str = "16:9",
+    profile: str = "auto",
+    images: list[str] | None = None,
+) -> str:
+    body = {
+        "model": "flow-image",
+        "prompt": prompt,
+        "size": size,
+        "response_format": "url",
+        "profile": profile,
+    }
+    if images:
+        body["images"] = images  # tối đa 4 URL công khai hoặc data:image/...;base64,...
     resp = requests.post(
         f"{BASE_URL}/v1/images/generations",
         headers=HEADERS,
-        json={
-            "model": "flow-image",
-            "prompt": prompt,
-            "size": size,
-            "response_format": "url",
-            "profile": profile,
-        },
+        json=body,
         timeout=300,
     )
     resp.raise_for_status()
@@ -294,20 +314,24 @@ def generate_flow_video(
     size: str = "16:9",
     resolution: str = "720p",
     profile: str = "auto",
+    images: list[str] | None = None,
     output_path: str = "output.mp4",
 ) -> str:
     # 1. Tạo task
+    body = {
+        "model": "flow-video",
+        "prompt": prompt,
+        "duration": duration,
+        "size": size,
+        "resolution": resolution,
+        "profile": profile,
+    }
+    if images:
+        body["images"] = images  # tối đa 4 ảnh tham chiếu (URL công khai hoặc data URL)
     create = requests.post(
         f"{BASE_URL}/v1/videos",
         headers=HEADERS,
-        json={
-            "model": "flow-video",
-            "prompt": prompt,
-            "duration": duration,
-            "size": size,
-            "resolution": resolution,
-            "profile": profile,
-        },
+        json=body,
         timeout=30,
     )
     create.raise_for_status()
@@ -412,7 +436,7 @@ while (true) {
 
 | HTTP Status | Ý nghĩa | Cách xử lý |
 |---|---|---|
-| `400` | Tham số không hợp lệ (ví dụ: sai `size`/`duration`/`resolution`, chưa tick profile Flow nào, truyền `images` hoặc `async: true` cho `flow-image`, vi phạm chính sách nội dung) | Kiểm tra `error.message` / `detail`; gọi `GET /v1/models` xem danh sách `profiles`. |
+| `400` | Tham số không hợp lệ (ví dụ: sai `size`/`duration`/`resolution`, chưa tick profile Flow nào, truyền `async: true` cho `flow-image`, gửi quá 4 ảnh tham chiếu hoặc kèm video/audio/PDF cho Flow, vi phạm chính sách nội dung) | Kiểm tra `error.message` / `detail`; gọi `GET /v1/models` xem danh sách `profiles`. |
 | `401` | Sai hoặc thiếu `MUSE2API_KEY` | Kiểm tra header `Authorization: Bearer ...` hoặc `x-api-key`. |
 | `402` | Tài khoản Flow hết tín dụng (`not enough credits`) | Tick thêm profile còn tín dụng trong `/admin` hoặc nạp thêm credits. |
 | `404` | Không tìm thấy `task_id` hoặc file media | Kiểm tra lại ID / file đã quá hạn `MUSE2API_MEDIA_RETENTION_DAYS`. |
