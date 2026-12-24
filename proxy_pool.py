@@ -463,9 +463,9 @@ class ProxyPoolManager:
             if e.get("kind") == "wireguard" and e.get("enabled", True):
                 try:
                     self.start_entry(e["id"])
-                    log.info("【代理池】WireGuard 隧道已就绪: %s (%s)", e.get("name"), e.get("server"))
+                    log.info("[Proxy pool] WireGuard tunnel ready: %s (%s)", e.get("name"), e.get("server"))
                 except Exception as exc:
-                    log.warning("【代理池】启动 WireGuard 隧道 %s 失败: %s", e.get("name"), exc)
+                    log.warning("[Proxy pool] failed to start WireGuard tunnel %s: %s", e.get("name"), exc)
 
     def stop_all(self) -> None:
         for pid in list(self._procs.keys()):

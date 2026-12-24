@@ -1,4 +1,4 @@
-"""账号池与任务存储（SQLite WAL 增量落盘，兼容旧 JSON 自动迁移）。"""
+"""Account pool and task storage (incremental SQLite WAL writes, auto-migrates legacy JSON)."""
 from __future__ import annotations
 
 from collections import deque
@@ -18,13 +18,13 @@ from proxy import public_proxy
 log = logging.getLogger("muse2api")
 _LOCK = threading.RLock()
 
-# 登录会话存在性检查；可用性仍须经上游认证（与 engine 一致）
-# hatch_vml 是可选工作区令牌，缺失不能据此拒绝会话导入
+# Login session presence check; usability still requires upstream auth (same as engine)
+# hatch_vml is an optional workspace token; its absence must not reject a session import
 ESSENTIAL_COOKIES = ("hatch_sess",)
 ONE_TAP_COOKIE = "__Host-hatch_one_tap"
 DEVICE_COOKIE = "hatch_native_auth_device"
 
-# 登录态瞬时握手 cookie（仅在 /api/auth/native/* 10 分钟窗口内使用，落盘保存会残留负有效期垃圾）
+# Short-lived login handshake cookies (only used in the 10-minute /api/auth/native/* window; persisting them leaves expired junk)
 EPHEMERAL_AUTH_COOKIES = frozenset({
     "hatch_native_auth_csrf",
     "hatch_native_auth_state",
@@ -37,10 +37,10 @@ EPHEMERAL_AUTH_COOKIES = frozenset({
     "hatch_post_login_oauth_url",
 })
 
-# One-Tap 静默免密续签提前量：
-#   - hatch_sess 寿命 30 天（/api/session 仅续签 48h hatch_vml，不延长 hatch_sess），剩 <15 天提前续签
-#   - hatch_native_auth_device 寿命 30 天，剩 <15 天提前续签
-#   - __Host-hatch_one_tap 寿命 90 天，剩 <30 天提前续签
+# How early One-Tap silent renewal kicks in:
+#   - hatch_sess lives 30 days (/api/session only renews the 48h hatch_vml, not hatch_sess): renew when <15 days left
+#   - hatch_native_auth_device lives 30 days: renew when <15 days left
+#   - __Host-hatch_one_tap lives 90 days: renew when <30 days left
 SESS_RENEW_THRESHOLD = 15 * 86400
 DEVICE_RENEW_THRESHOLD = 15 * 86400
 ONETAP_RENEW_THRESHOLD = 30 * 86400
@@ -55,7 +55,7 @@ def _is_pos(v) -> bool:
 
 def clean_auth_cookies(cookies: dict | None,
                        cookies_exp: dict | None = None) -> tuple[dict, dict]:
-    """清理瞬时认证握手 cookie 与无效过期时间戳，保留有效业务及免密续签凭据。"""
+    """Drop transient auth handshake cookies and invalid expiry stamps; keep valid session and renewal credentials."""
     ck = {k: v for k, v in (cookies or {}).items()
           if v and k not in EPHEMERAL_AUTH_COOKIES}
     ce = {k: int(v) for k, v in (cookies_exp or {}).items()
@@ -66,7 +66,7 @@ def clean_auth_cookies(cookies: dict | None,
 def needs_one_tap_renewal(cookies: dict | None,
                           cookies_exp: dict | None = None,
                           now: float | None = None) -> bool:
-    """判断账号是否具备 __Host-hatch_one_tap 且已进入静默免密续签窗口。"""
+    """Whether the account has __Host-hatch_one_tap and is inside the silent renewal window."""
     ck = cookies or {}
     if not ck.get(ONE_TAP_COOKIE):
         return False
@@ -88,13 +88,13 @@ def needs_one_tap_renewal(cookies: dict | None,
     return False
 
 
-# hatch_vml 固定约 2 天（由 /api/session 续签），hatch_sess 固定 30 天（由 One-Tap 免密续签）。
-# 账号实际可用截止时间取决于两者中较早到期的一条，避免 hatch_sess 临期时仍虚报「剩 48 小时」。
+# hatch_vml lasts about 2 days (renewed by /api/session), hatch_sess 30 days (renewed by One-Tap).
+# The real usable deadline is the earlier of the two, so a nearly expired hatch_sess is not reported as "48 hours left".
 VML_TTL = 2 * 86400
 
 
 def min_expiry(cookies_exp: dict | None) -> int | None:
-    """核心 cookie 里最早过期的那个（通用兜底，不区分哪条决定寿命）。"""
+    """Earliest expiry among the core cookies (generic fallback, whichever one decides the lifetime)."""
     if not cookies_exp:
         return None
     vals = []
@@ -119,12 +119,12 @@ def min_expiry(cookies_exp: dict | None) -> int | None:
 
 def account_expiry(cookies_exp: dict | None,
                    base_ts: int | None = None) -> int | None:
-    """账号实际失效时间。
+    """Actual expiry time of an account.
 
-    优先级：
-      1) hatch_vml 的真实 expires（最准）；
-      2) 拿不到就用 base_ts(导入/同步时刻) + VML_TTL 估算 —— 因为寿命就是 2 天；
-      3) 都没有再退回核心 cookie 最早过期。
+    Priority:
+      1) the real expires of hatch_vml (most accurate);
+      2) otherwise base_ts (import/sync time) + VML_TTL, since the lifetime is 2 days;
+      3) otherwise the earliest expiry among the core cookies.
     """
     ce = cookies_exp or {}
     vml = ce.get("hatch_vml")
@@ -961,7 +961,7 @@ class Store:
             self._db_replace_all_accounts()
         self._last_acc_use_write = now_mono
 
-    # ---------- 账号 ----------
+    # ---------- Accounts ----------
     def add_account(self, cookies: dict, label: str = "",
                     cookies_exp: dict | None = None) -> dict:
         with _LOCK:
@@ -1013,7 +1013,7 @@ class Store:
                 item["one_tap_due"] = needs_one_tap_renewal(ck, ce, now)
                 item["cookie_count"] = len(ck)
                 item["essential_ok"] = all(ck.get(n) for n in ESSENTIAL_COOKIES)
-                # 有效期是 hatch_vml 的实测 expires，还是按「2 天寿命」推算的
+                # Whether the expiry is the measured hatch_vml expires or derived from the "2 day lifetime"
                 item["expires_estimated"] = not _is_pos(ce.get("hatch_vml"))
                 vts_7d = self._prune_video_ts_7d(a, now)
                 cutoff_24h = now - self.VIDEO_WINDOW_SEC
@@ -1137,10 +1137,11 @@ class Store:
         txt = re.sub(r"\[\[hatch_widge.*$", "", txt)
         txt = re.sub(r"\s+", " ", txt).strip()
         for prefix in (
-            "账号视频/媒体额度已耗尽:",
-            "模型未生成媒体，仅返回文本:",
-            "任务异常:",
-            "额度受限:",
+            # Escaped Chinese below matches note/error prefixes already persisted in existing databases.
+            "\u8d26\u53f7\u89c6\u9891/\u5a92\u4f53\u989d\u5ea6\u5df2\u8017\u5c3d:",
+            "\u6a21\u578b\u672a\u751f\u6210\u5a92\u4f53\uff0c\u4ec5\u8fd4\u56de\u6587\u672c:",
+            "\u4efb\u52a1\u5f02\u5e38:",
+            "\u989d\u5ea6\u53d7\u9650:",
             "Video quota exhausted:",
             "Muse returned text only:",
             "Task error:",
@@ -1151,13 +1152,14 @@ class Store:
         low = txt.lower()
         if mode == "region" or "region or ip" in low:
             return "Region or IP not supported by Muse"
-        if mode == "timeout" or "等待生成超时" in txt or "timed out" in low or "timeout" in low:
+        # Escaped Chinese below matches muse.ai replies and legacy stored errors (timeout, 7-day, 24h, quota).
+        if mode == "timeout" or "\u7b49\u5f85\u751f\u6210\u8d85\u65f6" in txt or "timed out" in low or "timeout" in low:
             return "Generation timed out"
-        if re.search(r"近\s*7\s*天|7\s*天|last\s*7\s*days?|7[\s-]*days?|weekly", txt, re.I):
+        if re.search(r"\u8fd1\s*7\s*\u5929|7\s*\u5929|last\s*7\s*days?|7[\s-]*days?|weekly", txt, re.I):
             return "7-day video limit reached"
-        if re.search(r"滚动\s*24\s*小时|24\s*小时|24h|rolling\s*24|daily", txt, re.I):
+        if re.search(r"\u6eda\u52a8\s*24\s*\u5c0f\u65f6|24\s*\u5c0f\u65f6|24h|rolling\s*24|daily", txt, re.I):
             return "24h video limit reached"
-        if any(k in low for k in ("quota", "limit", "credits")) or any(k in txt for k in ("额度", "限额", "上限", "耗尽", "用完", "用尽")):
+        if any(k in low for k in ("quota", "limit", "credits")) or any(k in txt for k in ("\u989d\u5ea6", "\u9650\u989d", "\u4e0a\u9650", "\u8017\u5c3d", "\u7528\u5b8c", "\u7528\u5c3d")):
             return "Video quota reached"
         if re.search(r"[\u3400-\u9fff]", txt):
             return "Generation timed out" if mode == "timeout" else "Video quota reached"
@@ -1240,9 +1242,10 @@ class Store:
             a["video_timeout_streak"] = 0
             a["video_cooldown_cleared_at"] = now
             if (a.get("note") or "").startswith((
-                "⏳ 视频",
-                "视频额度冷却至",
-                "视频超时冷却至",
+                # Escaped Chinese below matches cooldown notes already persisted in existing databases.
+                "⏳ \u89c6\u9891",
+                "\u89c6\u9891\u989d\u5ea6\u51b7\u5374\u81f3",
+                "\u89c6\u9891\u8d85\u65f6\u51b7\u5374\u81f3",
                 "Video cooldown until",
                 "Timeout cooldown until",
                 "Region cooldown until",
@@ -1275,9 +1278,10 @@ class Store:
                     continue
                 err_s = str(t.get("error") or "")
                 if st == "failed" and any(ign in err_s for ign in (
-                    "服务重启中断",
-                    "已取消",
-                    "另一路并行生成已先出片",
+                    # Escaped Chinese below matches task errors already persisted in existing databases.
+                    "\u670d\u52a1\u91cd\u542f\u4e2d\u65ad",
+                    "\u5df2\u53d6\u6d88",
+                    "\u53e6\u4e00\u8def\u5e76\u884c\u751f\u6210\u5df2\u5148\u51fa\u7247",
                     "Interrupted by server restart",
                     "Cancelled because parallel attempt",
                     "Task cancelled",
@@ -1310,10 +1314,10 @@ class Store:
                     if now - fts <= 6 * 3600 and fts > cleared_at and cur_until <= now:
                         err_low = err_txt.lower()
                         is_quota = any(k in err_low for k in ("quota", "limit reached", "out of credits")) or any(
-                            k in err_txt for k in ("额度", "耗尽", "用完", "限额")
+                            k in err_txt for k in ("\u989d\u5ea6", "\u8017\u5c3d", "\u7528\u5b8c", "\u9650\u989d")
                         )
                         is_hi_timeout = (
-                            ("等待生成超时" in err_txt or "generation timed out" in err_low)
+                            ("\u7b49\u5f85\u751f\u6210\u8d85\u65f6" in err_txt or "generation timed out" in err_low)
                             and len(merged_24h) >= self.VIDEO_TIMEOUT_HIGH_USAGE
                         )
                         if is_quota or is_hi_timeout:
@@ -1352,8 +1356,8 @@ class Store:
                      force_rotate: bool = False, exclude_id: str | None = None,
                      exclude_ids: set[str] | list[str] | None = None,
                      record_use: bool = True, kind: str | None = None) -> dict | None:
-        """选择可用账号：视频任务自动跳过处于 24h 额度冷却的账号，并优先按 24h 已出片数最少均摊负载。
-        使用索引与最小堆实现 O((k + 1) log N) 调度（k 为被排除的忙碌账号数），适配万级/十万级账号池。"""
+        """Pick an available account: video tasks skip accounts in 24h quota cooldown and prefer the fewest videos produced in 24h.
+        Index plus min-heap gives O((k + 1) log N) scheduling (k = excluded busy accounts), fine for 10k-100k account pools."""
         with _LOCK:
             self._ensure_index()
             if not self._live_ids:
@@ -1403,7 +1407,7 @@ class Store:
             return acc
 
     def touch_keepalive(self, aid: str, ok: bool | None = True, note: str = ""):
-        """ok=None 仅记录未确认的检测；保留上次账号状态、成功保活时间和有效期。"""
+        """ok=None only records an unconfirmed check; the previous status, last successful keep-alive and expiry are kept."""
         with _LOCK:
             self._ensure_index()
             a = self._accounts_by_id.get(aid)
@@ -1414,7 +1418,7 @@ class Store:
                 a["ok"] = ok
             if ok is True:
                 a["last_keepalive"] = now_ts
-                # ponytail: 只信实际 Cookie 到期时间或原导入锚点，不凭检测成功虚推 48h。
+                # ponytail: trust only the real cookie expiry or the original import anchor; never push 48h forward on a successful check.
                 a["expires_at"] = account_expiry(
                     a.get("cookies_exp"), a.get("expiry_anchor") or a.get("created_at"))
             if note:
@@ -1444,13 +1448,13 @@ class Store:
             return self._accounts_by_id.get(aid)
 
     def update_account(self, aid: str, **kw) -> dict | None:
-        """更新标签 / 启用状态 / cookies / 有效期等；值为 None 的字段跳过。
+        """Update label / enabled / cookies / expiry etc.; fields set to None are skipped.
 
-        传了 cookies_exp 会自动重算 expires_at，不用调用方自己算。
-        估算锚点 expiry_anchor 的维护规则（避免有效期被反复虚推）：
-          - 读到了 hatch_vml 的真实 expires  -> 清空锚点，直接用真值；
-          - 读不到且锚点为空                -> 把锚点钉在当下（只钉一次）；
-          - 补入全新会话 cookie（重登）      -> 调用方显式传 expiry_anchor=now 重置。
+        Passing cookies_exp recalculates expires_at; callers do not compute it.
+        Rules for the expiry_anchor estimate (so expiry is not repeatedly pushed forward):
+          - real hatch_vml expires was read  -> clear the anchor and use the real value;
+          - nothing read and anchor empty    -> pin the anchor to now (only once);
+          - brand new session cookie (re-login) -> caller passes expiry_anchor=now to reset.
         """
         with _LOCK:
             self._ensure_index()
@@ -1554,7 +1558,7 @@ class Store:
             "accounts": sample,
         }
 
-    # ---------- 任务 ----------
+    # ---------- Tasks ----------
     def _prune_tasks(self) -> list[str]:
         """Keep all queued/processing tasks and only the newest max_tasks finished records."""
         max_keep = max(50, int(getattr(self.cfg, "max_tasks", 500) or 500))

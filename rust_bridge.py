@@ -142,7 +142,7 @@ def start(cfg=None) -> bool:
             _PROC = subprocess.Popen([bin_path], **popen_kwargs)
             _EVER_SPAWNED = True
         except Exception as exc:
-            log.warning("启动 Rust Noise worker 失败: %s", exc)
+            log.warning("failed to start the Rust Noise worker: %s", exc)
             _PROC = None
             return False
         _BASE_URL = f"http://{bind}"
@@ -150,14 +150,14 @@ def start(cfg=None) -> bool:
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
         if _PROC is not None and _PROC.poll() is not None:
-            log.warning("Rust Noise worker 提前退出 (rc=%s)", _PROC.returncode)
+            log.warning("Rust Noise worker exited early (rc=%s)", _PROC.returncode)
             stop(disable_restart=False)
             return False
         if health(cfg, timeout=0.4) is not None:
-            log.info("【Rust 引擎】muse-noise-worker 已就绪 (%s)", _BASE_URL)
+            log.info("[Rust engine] muse-noise-worker ready (%s)", _BASE_URL)
             return True
         time.sleep(0.08)
-    log.warning("Rust Noise worker 启动超时，回退 Python Noise 实现")
+    log.warning("Rust Noise worker start timed out, falling back to the Python Noise implementation")
     stop(disable_restart=False)
     return False
 

@@ -19,7 +19,7 @@ os.environ.update(MUSE2API_HOME=HOME.name, MUSE2API_PROFILE_ROOT=HOME.name,
 import app  # noqa: E402
 
 PROMPT = "Say hello"
-REPLY = ["Hello ", "world, ", "你好"]
+REPLY = ["Hello ", "world, ", "\u4f60\u597d"]
 
 
 def parse_sse(raw: bytes) -> list[tuple[str, dict]]:
@@ -204,8 +204,8 @@ class AnthropicMessagesTests(unittest.TestCase):
         self.assertEqual(res["status"], 200)
         prompt = self.captured_prompts[0]
         self.assertIn("Be concise.", prompt)
-        self.assertIn("【调用工具 weather】", prompt)
-        self.assertIn("【工具结果】", prompt)
+        self.assertIn("[Call tool weather]", prompt)
+        self.assertIn("[Tool output]", prompt)
         self.assertIn("Sunny 22C", prompt)
         body = json.loads(res["body"])
         self.assertEqual(body["stop_reason"], "end_turn")

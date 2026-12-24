@@ -22,7 +22,7 @@ store = python_constant(ROOT / "store.py", "ESSENTIAL_COOKIES")
 assert engine == store == EXPECTED_IMPORT, (engine, store)
 assert "hatch_gw" not in engine
 admin = (ROOT / "admin.html").read_text(encoding="utf-8")
-assert "muse.ai 的 4 条核心 cookie" not in admin
+assert "muse.ai \u7684 4 \u6761\u6838\u5fc3 cookie" not in admin
 assert "muse.ai's 4 core cookies" not in admin
 assert "không chặn nhập" in admin
 assert "Required cookies:" in admin

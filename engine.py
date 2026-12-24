@@ -1,10 +1,10 @@
-"""Muse 生成引擎：用真实网页会话驱动 muse.ai 完成生图/生视频。
+"""Muse generation engine: drives muse.ai with a real web session for image and video generation.
 
-已验证流程：
-  注入 cookie -> 打开 https://muse.ai/ -> 定位 textarea(placeholder=消息)
-  -> Input.insertText 填入 -> 点「发送」
-  -> 等待新的附件容器 [data-testid^=hatch-chat-attachment-presentation-]
-  -> 从该容器内的 img/video 取 blob 字节 -> 落盘
+Verified flow:
+  inject cookies -> open https://muse.ai/ -> locate the textarea (message placeholder)
+  -> Input.insertText -> click Send
+  -> wait for a new attachment container [data-testid^=hatch-chat-attachment-presentation-]
+  -> take the blob bytes from the img/video inside it -> write to disk
 """
 from __future__ import annotations
 
@@ -42,17 +42,17 @@ from proxy import HTTPProxyRelay, request_proxy_context
 log = logging.getLogger("muse2api")
 
 ATT_SEL = '[data-testid^="hatch-chat-attachment-presentation-"]'
-# 参考素材上限对齐 muse.ai 网页端（maxFilesPerUpload=10 / maxFileSize=40 MiB /
-# maxVideoDurationSeconds=120）。常量名沿用 *_IMAGES，但统计的是全部素材。
+# Reference limits match the muse.ai web app (maxFilesPerUpload=10 / maxFileSize=40 MiB /
+# maxVideoDurationSeconds=120). Constant names keep *_IMAGES but count every file type.
 MAX_REFERENCE_IMAGES = 10
 MAX_REFERENCE_IMAGE_BYTES = 40 * 1024 * 1024
 MAX_REFERENCE_TOTAL_BYTES = 100 * 1024 * 1024
 MAX_REFERENCE_VIDEO_SECONDS = 120
 _MIB = 1024 * 1024
 
-# 允许上传到 muse 输入框的素材类型 -> 落盘扩展名。
-# 图片/视频/文档取自 muse 前端白名单；音频不在白名单里，但输入框接受，
-# 且实测模型能读出 wav 的内容，所以一并放开。
+# File types allowed into the muse composer -> extension used on disk.
+# Images/videos/documents come from the muse frontend whitelist; audio is not on it, but the composer
+# accepts it and the model was observed to read wav content, so it is allowed too.
 REFERENCE_MIME_EXT = {
     "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
     "image/webp": ".webp", "image/heic": ".heic", "image/heif": ".heif",
@@ -85,19 +85,19 @@ _MIME_ALIASES = {
     "audio/x-aac": "audio/aac", "audio/aacp": "audio/aac",
     "text/x-markdown": "text/markdown", "application/x-pdf": "application/pdf",
 }
-# 这些声明类型不可信，按文件头识别
+# These declared types are not trustworthy; identify by file header
 _GENERIC_MIMES = {"", "application/octet-stream", "binary/octet-stream",
                   "application/binary", "application/unknown"}
 
 
 def reference_kind(mime: str) -> str:
-    """image / video / audio / document。"""
+    """image / video / audio / document."""
     head = (mime or "").split("/", 1)[0]
     return head if head in ("image", "video", "audio") else "document"
 
 
 def _sniff_mime(data: bytes) -> str | None:
-    """按文件头识别素材类型；识别不了返回 None。"""
+    """Identify the media type from the file header; None if unknown."""
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     if data.startswith(b"\xff\xd8\xff"):
@@ -139,7 +139,7 @@ def _sniff_mime(data: bytes) -> str | None:
 
 
 def _mp4_duration(data: bytes) -> float | None:
-    """读 mp4/mov 的 moov/mvhd 时长（秒）；解析不了返回 None。"""
+    """Read the duration (seconds) from mp4/mov moov/mvhd; None if it cannot be parsed."""
     def boxes(start: int, end: int):
         pos = start
         while pos + 8 <= end:
@@ -220,8 +220,8 @@ def _webm_duration(data: bytes) -> float | None:
     return None
 
 
-# 决定账号生死的核心 cookie（缺失或过期 = 会话失效）
-# hatch_sess 是登录凭据；hatch_vml 可由工作区签发，缺少不阻止导入
+# Core cookies that decide whether an account is alive (missing or expired = dead session)
+# hatch_sess is the login credential; hatch_vml can be issued by the workspace, so its absence does not block import
 ESSENTIAL_COOKIES = ("hatch_sess",)
 
 
@@ -570,7 +570,7 @@ class MuseEngine:
     def current_context_id(self, val: str | None):
         self._ensure_local().current_context_id = val
 
-    # ---------------- 浏览器生命周期 ----------------
+    # ---------------- Browser lifecycle ----------------
     def _debug_url(self):
         return f"http://127.0.0.1:{self.cfg.cdp_port}/json/version"
 
@@ -597,7 +597,7 @@ class MuseEngine:
                 f"--user-data-dir={self.cfg.profile_dir}",
                 "about:blank",
             ]
-            # 尝试复用已有健康 CDP
+            # Try to reuse an existing healthy CDP
             if not self.proc:
                 try:
                     v = http_json(self._debug_url(), timeout=1)
@@ -607,7 +607,7 @@ class MuseEngine:
                 except Exception:
                     pass
 
-            # 清理残留锁
+            # Clean up stale locks
             for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
                 lp = os.path.join(self.cfg.profile_dir, lock_name)
                 if os.path.exists(lp) or os.path.islink(lp):
@@ -701,10 +701,10 @@ class MuseEngine:
             with self._contexts_lock:
                 if self._active_contexts:
                     return
-            log.info("【浏览器回收】当前无活跃浏览器上下文，关闭闲置 Chromium 释放内存")
+            log.info("[Browser reclaim] no active browser context, closing idle Chromium to free memory")
             self._stop_locked()
 
-    # ---------------- 页面 ----------------
+    # ---------------- Page ----------------
     @property
     def download_dir(self) -> str:
         return getattr(self._ensure_local(), "download_dir", None) or self.cfg.download_dir
@@ -718,7 +718,7 @@ class MuseEngine:
         return directory
 
     def _close_page(self):
-        """关闭当前线程专属的页面并销毁隔离的 BrowserContext，彻底释放内存与 Session。"""
+        """Close this thread's page and destroy its isolated BrowserContext, fully freeing memory and session."""
         p = self.page
         ctx_id = self.current_context_id
         if p:
@@ -813,7 +813,7 @@ class MuseEngine:
     @staticmethod
     def _harvest_response_cookies(resp, cur_cookies: dict, cur_exp: dict,
                                   ignore_deletions: bool = False) -> bool:
-        """按原始 Set-Cookie 顺序提取轮换 Cookie（兼容 curl_cffi、同响应先 Max-Age=0 清旧域再下发新值及测试桩 CookieJar）。"""
+        """Extract rotated cookies in original Set-Cookie order (handles curl_cffi, a Max-Age=0 clear followed by a new value in one response, and test stub CookieJars)."""
         from email.utils import parsedate_to_datetime
         from http.cookies import SimpleCookie
         from store import EPHEMERAL_AUTH_COOKIES
@@ -891,14 +891,14 @@ class MuseEngine:
     @staticmethod
     def _renew_one_tap_with_proxy(cookies: dict, expires: dict | None,
                                   proxy: dict | None, proxy_options: dict) -> dict:
-        """通过 muse.ai 原生 One-Tap 协议静默续签 hatch_sess (+30d) / __Host-hatch_one_tap (+90d) / device (+30d)。"""
+        """Silently renew hatch_sess (+30d) / __Host-hatch_one_tap (+90d) / device (+30d) via muse.ai's native One-Tap protocol."""
         from store import EPHEMERAL_AUTH_COOKIES, ONE_TAP_COOKIE, clean_auth_cookies
 
         base_cookies, base_exp = clean_auth_cookies(cookies, expires)
         if not base_cookies.get(ONE_TAP_COOKIE):
             raise MuseAuthError("Missing One-Tap cookie for 30-day auto renewal")
 
-        # 构造未登录态握手 Cookie 罐（剥离旧 hatch_sess / hatch_vml，保留 __Host-hatch_one_tap / device / datr）
+        # Build a logged-out handshake cookie jar (drop old hatch_sess / hatch_vml, keep __Host-hatch_one_tap / device / datr)
         flow_jar = {k: v for k, v in base_cookies.items() if k not in ("hatch_sess", "hatch_vml")}
         flow_exp = {k: v for k, v in base_exp.items() if k in flow_jar}
         proxies = proxy_options.get("proxies")
@@ -1016,7 +1016,7 @@ class MuseEngine:
     @staticmethod
     def renew_one_tap_http(cookies: dict, expires: dict | None = None,
                            proxy: dict | None = None) -> dict:
-        """独立调用 One-Tap 静默免密续签（严格遵循账号独立代理上下文）。"""
+        """Run One-Tap silent renewal on its own (strictly through the account's own proxy context)."""
         with request_proxy_context(proxy) as proxy_options:
             return MuseEngine._renew_one_tap_with_proxy(cookies, expires, proxy, proxy_options)
 
@@ -1024,10 +1024,10 @@ class MuseEngine:
     def renew_session_http(cookies: dict, expires: dict | None = None,
                            wake_vm: bool = True, proxy: dict | None = None,
                            allow_one_tap: bool = True) -> dict:
-        """双层静默保活续签：
-        1. 当 hatch_sess(<15d) / device(<15d) / one_tap(<30d) 进入续签窗口，或 /api/session 返回 401 时，
-           自动调用原生 One-Tap 免密协议续签 hatch_sess (+30d) 与 __Host-hatch_one_tap (+90d)；
-        2. 调用 muse.ai/api/session 续签 hatch_vml (+48h)，并按需调用 /api/hatch/vm/wake 唤醒工作区 VM。"""
+        """Two-layer silent keep-alive renewal:
+        1. When hatch_sess(<15d) / device(<15d) / one_tap(<30d) enters its renewal window, or /api/session returns 401,
+           run the native One-Tap protocol to renew hatch_sess (+30d) and __Host-hatch_one_tap (+90d);
+        2. call muse.ai/api/session to renew hatch_vml (+48h) and call /api/hatch/vm/wake as needed to wake the workspace VM."""
         from store import EPHEMERAL_AUTH_COOKIES, ONE_TAP_COOKIE, clean_auth_cookies
 
         with request_proxy_context(proxy) as proxy_options:
@@ -1045,22 +1045,22 @@ class MuseEngine:
                     cur_cookies = ot_res["cookies"]
                     cur_exp = ot_res["cookies_exp"]
                     one_tap_renewed = True
-                    log.info("【One-Tap 免密续签】已自动续签 30 天 hatch_sess 与 90 天 one_tap (%s)",
+                    log.info("[One-Tap renewal] renewed 30-day hatch_sess and 90-day one_tap (%s)",
                              ot_res.get("display_label") or "ok")
                 except MuseProxyError:
                     raise
                 except MuseAuthError as ot_auth_exc:
-                    # 免密凭据本身已被上游判定失效（如 invalidNonce / 2FA / 无可用卡片），剔除死令牌避免每 15 分钟重复空刷
+                    # Upstream already rejected the renewal credential (invalidNonce / 2FA / no usable card): drop the dead token to avoid retrying every 15 minutes
                     cur_cookies.pop(ONE_TAP_COOKIE, None)
                     cur_exp.pop(ONE_TAP_COOKIE, None)
                     one_tap_pruned = True
                     if not cur_cookies.get("hatch_sess"):
                         raise
-                    log.warning("【One-Tap 预续签】免密令牌已失效并自动剔除，继续使用现有 hatch_sess: %s", ot_auth_exc)
+                    log.warning("[One-Tap pre-renewal] renewal token is dead and was removed, keeping the current hatch_sess: %s", ot_auth_exc)
                 except Exception as ot_exc:
                     if not cur_cookies.get("hatch_sess"):
                         raise
-                    log.warning("【One-Tap 预续签】免密刷新未成功，继续使用现有 hatch_sess 检测: %s", ot_exc)
+                    log.warning("[One-Tap pre-renewal] refresh did not succeed, continuing with the current hatch_sess check: %s", ot_exc)
 
             def _fetch_session():
                 hdrs = {
@@ -1094,7 +1094,7 @@ class MuseEngine:
             if proxy and r.status_code == 407:
                 raise MuseProxyError("Proxy auth failed (HTTP 407), check username/password")
 
-            # 被动自愈：hatch_sess 已满 30 天过期返回 401 时，若持有 __Host-hatch_one_tap 立即静默免密重登一次
+            # Passive self-heal: when a 30-day-old hatch_sess returns 401 and __Host-hatch_one_tap exists, silently re-login once
             if r.status_code == 401 and allow_one_tap and not one_tap_attempted and cur_cookies.get(ONE_TAP_COOKIE):
                 one_tap_attempted = True
                 try:
@@ -1103,7 +1103,7 @@ class MuseEngine:
                     cur_cookies = ot_res["cookies"]
                     cur_exp = ot_res["cookies_exp"]
                     one_tap_renewed = True
-                    log.info("【One-Tap 401 自愈】账号 hatch_sess 已过期，免密自动重登成功 (%s)",
+                    log.info("[One-Tap 401 self-heal] hatch_sess expired, silent re-login succeeded (%s)",
                              ot_res.get("display_label") or "ok")
                     headers, r = _fetch_session()
                     if proxy and r.status_code == 407:
@@ -1111,7 +1111,7 @@ class MuseEngine:
                 except MuseProxyError:
                     raise
                 except Exception as ot_exc:
-                    log.warning("【One-Tap 401 自愈】免密重登未通过: %s", ot_exc)
+                    log.warning("[One-Tap 401 self-heal] silent re-login failed: %s", ot_exc)
 
             if r.status_code == 401:
                 raise MuseAuthError("Session expired (HTTP 401), sign in again or update cookies")
@@ -1684,7 +1684,7 @@ class MuseEngine:
         if found_id:
             with cls._SUBSCRIPTION_ACTION_LOCK:
                 cls._SUBSCRIPTION_ACTION_ID = found_id
-            log.info("【额度接口】已自动更新 fetchSubscriptionAction ID: %s", found_id[:12])
+            log.info("[Quota API] updated the fetchSubscriptionAction ID: %s", found_id[:12])
         return found_id
 
     @classmethod
@@ -1771,7 +1771,7 @@ class MuseEngine:
             }
 
     def _apply_cookies(self, page: CDP, cookies: dict, expires: dict | None = None):
-        """注入 cookie。彻底清空旧账号 cookie 保证隔离；__Host- 前缀按 RFC 注入无 domain 主机级凭据；未知 expires 不伪造 7 天有效期。"""
+        """Inject cookies. Clears old account cookies completely for isolation; __Host- cookies are set host-only without a domain per the RFC; unknown expires is not faked as 7 days."""
         from store import EPHEMERAL_AUTH_COOKIES
         try:
             page.send("Network.clearBrowserCookies")
@@ -1823,11 +1823,11 @@ class MuseEngine:
                     pass
 
     def read_cookies(self) -> dict[str, dict]:
-        """从当前页面读回 cookie（**包含 httpOnly**，这是网页 JS 做不到的）。
+        """Read cookies back from the current page (**including httpOnly**, which page JS cannot do).
 
-        返回 {name: {"value":..., "expires": unix秒 或 -1}}。
-        用途：muse.ai 在访问时会续期部分 cookie，生成完读回来写进账号池，
-        账号就不容易过期。
+        Returns {name: {"value":..., "expires": unix seconds or -1}}.
+        Why: muse.ai renews some cookies on visit; reading them back into the account pool after a generation
+        keeps the account from expiring so easily.
         """
         if not self.page:
             return {}
@@ -1849,7 +1849,7 @@ class MuseEngine:
         return out
 
     def _wait_ws_ready(self, page: CDP, timeout: float = 15.0) -> bool:
-        """等待 muse.ai 页面完成 React hydration 且不再处于 Connecting... 状态。"""
+        """Wait until the muse.ai page finished React hydration and is no longer Connecting..."""
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
@@ -1872,16 +1872,16 @@ class MuseEngine:
         return False
 
     def reset_thread(self, for_chat: bool = False):
-        """关闭残留弹窗并确保处于干净会话且 WebSocket 已就绪。
-        对于纯文本对话（for_chat=True），若当前热页面无附件、无卡死且气泡数较少，直接复用现有热连接以实现 2s 级秒回。"""
+        """Close leftover popups and make sure the session is clean and the WebSocket ready.
+        For plain text chat (for_chat=True), a hot page with no attachments, not stuck and few bubbles is reused for a ~2s reply."""
         if not self.page:
             return
         try:
             needs_nav = self.page.js("""(function(forChat){
                 var d = document.querySelector('[role="dialog"]');
                 if (d) {
-                    // 优先点明确的关闭按钮；视频查看器里第一个按钮可能是「下载」，不能盲点
-                    var c = d.querySelector('button[aria-label*="close" i], button[aria-label*="关闭"], [data-testid*="close" i]');
+                    // Click an explicit close button first; in the video viewer the first button may be "Download", so never click blindly
+                    var c = d.querySelector('button[aria-label*="close" i], button[aria-label*="\u5173\u95ed"], [data-testid*="close" i]');
                     if (c) c.click();
                     else if (d.querySelector('video')) {
                         var t = document.activeElement || document.body;
@@ -1896,7 +1896,7 @@ class MuseEngine:
                 var hasAtts = document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]').length > 0;
                 var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
                     || document.querySelector('button[aria-label*="Stop" i]')
-                    || document.querySelector('button[aria-label*="停止"]'));
+                    || document.querySelector('button[aria-label*="\u505c\u6b62"]'));
                 var bodyTxt = document.body ? (document.body.innerText || '') : '';
                 var hasStuck = bodyTxt.indexOf('Still sending') !== -1 || bodyTxt.indexOf('Connecting...') !== -1;
                 if (hasStop || hasStuck || hasAtts) return true;
@@ -1931,7 +1931,7 @@ class MuseEngine:
         try:
             sink(account_id, dict(cookies), dict(expires or {}))
         except Exception as e:  # noqa: BLE001
-            log.warning("保存轮换后的 cookie 失败 %s: %s", account_id, e)
+            log.warning("failed to save rotated cookies %s: %s", account_id, e)
 
     def ensure_page(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
         resolver = getattr(self, "proxy_resolver", None)
@@ -1948,7 +1948,7 @@ class MuseEngine:
             except Exception:
                 pass
         self._close_page()
-        # 仅当距离上次 HTTP 续签超过 10 分钟时才在主链路调用 /api/session，避免每次切号重复阻塞
+        # Call /api/session on the main path only if the last HTTP renewal is over 10 minutes old, to avoid blocking on every account switch
         last_map = getattr(self, "_last_http_renew", None)
         if last_map is None:
             last_map = {}
@@ -1974,10 +1974,10 @@ class MuseEngine:
                         self._report_rotated_cookies(account_id, cookies, expires)
                 if account_id:
                     last_map[account_id] = now_ts
-                log.warning("预续签 /api/session 未分配工作区（继续用%s cookie 加载页面）: %s",
-                            "轮换后的新" if e.rotated else "现有", e)
+                log.warning("/api/session pre-renewal got no workspace (loading the page with %s cookies): %s",
+                            "the newly rotated" if e.rotated else "the existing", e)
             except Exception as e:
-                log.warning("预续签 /api/session 失败（继续尝试浏览器加载）: %s", e)
+                log.warning("/api/session pre-renewal failed (still trying to load in the browser): %s", e)
 
         page = self._open_page(proxy=proxy) if proxy else self._open_page()
         self.page = page  # Cleanup must also own pages that never become ready.
@@ -1996,12 +1996,12 @@ class MuseEngine:
             except Exception:
                 early_body = ""
             fast_fail = (
-                (proxy and re.search(r"err_(?:proxy|tunnel)|proxy authentication|代理认证失败", early_body, re.I))
-                or re.search(r"log in|sign in|create an account|登录|use another account", early_body)
+                (proxy and re.search(r"err_(?:proxy|tunnel)|proxy authentication|\u4ee3\u7406\u8ba4\u8bc1\u5931\u8d25", early_body, re.I))
+                or re.search(r"log in|sign in|create an account|\u767b\u5f55|use another account", early_body)
             )
             if not fast_fail:
                 rest_wait = max(15.0, login_wait - first_wait)
-                log.warning("muse.ai 首轮导航 %.0fs 未就绪，正在重发 Page.navigate（剩余预算 %.0fs）...",
+                log.warning("muse.ai first navigation not ready after %.0fs, resending Page.navigate (remaining budget %.0fs)...",
                             first_wait, rest_wait)
                 try:
                     page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
@@ -2018,26 +2018,26 @@ class MuseEngine:
         except Exception:
             body = ""
         self._close_page()
-        if proxy and re.search(r"err_(?:proxy|tunnel)|proxy authentication|代理认证失败", body, re.I):
+        if proxy and re.search(r"err_(?:proxy|tunnel)|proxy authentication|\u4ee3\u7406\u8ba4\u8bc1\u5931\u8d25", body, re.I):
             raise MuseProxyError("Browser proxy connection failed, check node or auth")
         if "connecting..." in body:
             raise MuseGenerationError("Muse gateway timed out, switching account")
         # Distinguish an expired session from a page that never became ready.
-        if re.search(r"log in|sign in|create an account|登录|use another account", body):
+        if re.search(r"log in|sign in|create an account|\u767b\u5f55|use another account", body):
             raise MuseAuthError("Signed out by Muse, please sign in again")
         raise MuseGenerationError("Muse page load timed out, session not confirmed invalid")
 
     def close_current_page(self):
-        """显式释放当前线程所持有的页面和隔离上下文。"""
+        """Explicitly release the page and isolated context held by this thread."""
         self._close_page()
 
     def refresh(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
         self._close_page()
         return self.ensure_page(cookies, expires, account_id=account_id)
 
-    # ---------------- 额度查询（Settings 面板） ----------------
-    # muse.ai 的额度在底部 Settings 菜单 → Settings 项 → 设置面板的
-    # General → Usage 区块里，形如：
+    # ---------------- Quota lookup (Settings panel) ----------------
+    # muse.ai shows quota under the bottom Settings menu -> Settings item -> settings panel,
+    # in the General -> Usage section, like:
     #   Free plan
     #   Weekly limit resets on Sep 30
     #   1% used
@@ -2059,7 +2059,7 @@ class MuseEngine:
     _QUOTA_SETTINGS_JS = r"""(() => {
         const visible = e => e.getClientRects().length > 0
             && getComputedStyle(e).visibility !== 'hidden';
-        const labels = ['Settings', '設定', '设置'];
+        const labels = ['Settings', '\u8a2d\u5b9a', '\u8bbe\u7f6e'];
         const b = [...document.querySelectorAll('[data-testid="hatch-dock-more"]')].find(visible)
             || [...document.querySelectorAll('button,[role=button]')].find(e =>
                 visible(e) && labels.includes((e.getAttribute('aria-label') || '').trim()));
@@ -2071,9 +2071,9 @@ class MuseEngine:
     _QUOTA_MENU_JS = r"""(() => {
         const visible = e => e.getClientRects().length > 0
             && getComputedStyle(e).visibility !== 'hidden';
-        const labels = ['Settings', '設定', '设置'];
+        const labels = ['Settings', '\u8a2d\u5b9a', '\u8bbe\u7f6e'];
         const exact = e => labels.includes((e.textContent || '').trim());
-        // Menu items include a shortcut suffix (for example 設定Ctrl+,).
+        // Menu items include a shortcut suffix (for example \u8a2d\u5b9aCtrl+,).
         const b = [...document.querySelectorAll('[role=menuitem]')].find(e =>
             visible(e) && (exact(e) || [...e.querySelectorAll('span,div')].some(exact)))
             || [...document.querySelectorAll('[role=menu] button,[role=menu] span,[role=menu] div')]
@@ -2133,39 +2133,40 @@ class MuseEngine:
             self._close_page()
 
     @staticmethod
+    # Escaped Chinese below matches the muse.ai Settings panel text (Chinese UI).
     def _parse_quota(txt: str) -> dict:
         """Parse English, traditional Chinese and simplified Chinese usage text."""
         normalized = unicodedata.normalize('NFKC', txt or '')
         lines = [ln.strip() for ln in normalized.splitlines() if ln.strip()]
         # Avoid unrelated account/profile text before the Usage section.
         start = next((i + 1 for i, ln in enumerate(lines)
-                      if ln.lower() in ('usage', '用量', '使用量')), 0)
+                      if ln.lower() in ('usage', '\u7528\u91cf', '\u4f7f\u7528\u91cf')), 0)
         lines = lines[start:]
         end = next((i for i, ln in enumerate(lines)
-                    if ln.lower() in ('language', '语言', '語言')), len(lines))
+                    if ln.lower() in ('language', '\u8bed\u8a00', '\u8a9e\u8a00')), len(lines))
         lines = lines[:end]
         out: dict = {'raw': '\n'.join(lines[:40])}
         for ln in lines:
-            if re.fullmatch(r'.{1,60}?(?:\s+plan|計劃|计划|方案)', ln, re.I):
+            if re.fullmatch(r'.{1,60}?(?:\s+plan|\u8a08\u5283|\u8ba1\u5212|\u65b9\u6848)', ln, re.I):
                 out['plan'] = ln
                 break
         text = '\n'.join(lines)
         reset = re.search(r'Weekly limit resets? on ([^\n]+)', text, re.I)
         if not reset:
             reset = re.search(
-                r'(?:每(?:週|周|星期)|週|周)(?:上限|限額|限额|額度|额度)'
-                r'(?:會|会|將|将)?(?:於|于|在)\s*([^\n]+?)\s*(?:重設|重置)', text)
+                r'(?:\u6bcf(?:\u9031|\u5468|\u661f\u671f)|\u9031|\u5468)(?:\u4e0a\u9650|\u9650\u984d|\u9650\u989d|\u984d\u5ea6|\u989d\u5ea6)'
+                r'(?:\u6703|\u4f1a|\u5c07|\u5c06)?(?:\u65bc|\u4e8e|\u5728)\s*([^\n]+?)\s*(?:\u91cd\u8a2d|\u91cd\u7f6e)', text)
         if reset:
             out['weekly_reset'] = reset.group(1).strip()
 
         extra_at = next((i for i, ln in enumerate(lines) if re.match(
-            r'^(?:(?:Additional|Extra)\s+tokens|(?:額外|额外)(?:的)?(?:符元|符記|代幣|代币|令牌|憑證|凭证|tokens))',
+            r'^(?:(?:Additional|Extra)\s+tokens|(?:\u984d\u5916|\u989d\u5916)(?:\u7684)?(?:\u7b26\u5143|\u7b26\u8a18|\u4ee3\u5e63|\u4ee3\u5e01|\u4ee4\u724c|\u6191\u8b49|\u51ed\u8bc1|tokens))',
             ln, re.I)), len(lines))
 
         def percentage(line):
-            m = re.search(r'(\d+(?:\.\d+)?)\s*%\s*(?:used\b|已(?:使)?用)', line, re.I)
+            m = re.search(r'(\d+(?:\.\d+)?)\s*%\s*(?:used\b|\u5df2(?:\u4f7f)?\u7528)', line, re.I)
             if not m:
-                m = re.search(r'已(?:使)?用\s*(\d+(?:\.\d+)?)\s*%', line)
+                m = re.search(r'\u5df2(?:\u4f7f)?\u7528\s*(\d+(?:\.\d+)?)\s*%', line)
             if not m:
                 return None
             value = float(m.group(1))
@@ -2186,13 +2187,13 @@ class MuseEngine:
                 if left:
                     out['extra_left'] = left.group(1).strip()
                 break
-        if re.search(r'Never expires|永不過期|永不过期', text, re.I):
+        if re.search(r'Never expires|\u6c38\u4e0d\u904e\u671f|\u6c38\u4e0d\u8fc7\u671f', text, re.I):
             out['extra_expires'] = 'never'
         # A plan label alone is not a successful quota read. Preserve old cache.
         out['found'] = 'weekly_used_pct' in out
         return out
 
-    # ---------------- 附件（生成结果） ----------------
+    # ---------------- Attachments (generation results) ----------------
     _ATT_JS = (
         "(function(){"
         "var list = []; var seen = new Set();"
@@ -2242,10 +2243,10 @@ class MuseEngine:
         except Exception:  # noqa: BLE001
             return []
 
-    # ---------------- 发送 ----------------
-    # 检查「文字真的进了输入框 + Send 按钮真的被渲染出来」。
-    # 两个条件缺一不可：Send 按钮只有 React state 里有文字才会渲染 ——
-    # 它在，就说明 React 真的收到了输入（不是 DOM value 被改了而已）。
+    # ---------------- Send ----------------
+    # Check that the text really reached the composer and the Send button was really rendered.
+    # Both are required: the Send button only renders when React state holds text, so
+    # its presence proves React received the input (not just that the DOM value changed).
     _SEND_BUTTON_JS = r"""(function(){
         function visible(e){
             return e.getClientRects().length > 0
@@ -2256,7 +2257,7 @@ class MuseEngine:
             ta = Array.from(document.querySelectorAll('textarea')).find(visible);
         }
         if (!ta) return null;
-        var label = /^(?:send(?:\s+message)?|发送(?:消息)?|發送(?:訊息)?|傳送(?:訊息)?|送出)$/i;
+        var label = /^(?:send(?:\s+message)?|\u53d1\u9001(?:\u6d88\u606f)?|\u767c\u9001(?:\u8a0a\u606f)?|\u50b3\u9001(?:\u8a0a\u606f)?|\u9001\u51fa)$/i;
         var testId = /^(?:hatch-composer-send-button|composer-send-button|send-button)$/i;
         function isSend(b){
             // The Send button itself uses the bg-chat-user-bubble color class.
@@ -2295,7 +2296,7 @@ class MuseEngine:
     )
 
     def _send(self, prompt: str):
-        # 1. 确保 textarea 滚动到视口中央并获得真实焦点
+        # 1. Scroll the textarea to the middle of the viewport and give it real focus
         try:
             self.page.js("""(function(){
                 var ta = document.querySelector('textarea');
@@ -2322,8 +2323,8 @@ class MuseEngine:
                             "button": "left", "clickCount": 1})
         time.sleep(0.1)
 
-        # 触发 React 18 原型 setter 以及 input/change 事件以同步发送按钮状态
-        # （对于 DeepSeek/Codex 等 100KB+ 超长上下文，直接走原型 setter 仅需 <1s，避免 Input.insertText 逐字注入卡死）
+        # Use React 18's prototype setter plus input/change events to sync the send button state
+        # (for 100KB+ contexts such as DeepSeek/Codex the prototype setter takes <1s and avoids Input.insertText hanging)
         _SETTER_JS = (
             "(function(t){var ta=document.querySelector('textarea');"
             "if(!ta) return 0;"
@@ -2338,7 +2339,7 @@ class MuseEngine:
             self.page.send("Input.insertText", {"text": prompt})
             self.page.js(_SETTER_JS % json.dumps(prompt))
 
-        # 等待发送按钮就绪并点击
+        # Wait for the send button to be ready and click it
         clicked = "no-button"
         t_deadline = time.time() + 3.0
         while time.time() < t_deadline:
@@ -2349,7 +2350,7 @@ class MuseEngine:
             time.sleep(0.08)
 
         if clicked != "clicked":
-            # 兜底：Ctrl+Enter 或普通 Enter
+            # Fallback: Ctrl+Enter or plain Enter
             for combo in ({"modifiers": 1}, {}):
                 for t in ("keyDown", "char", "keyUp"):
                     params = {"type": t, "key": "Enter", "code": "Enter",
@@ -2370,7 +2371,7 @@ class MuseEngine:
         return clicked
 
     def _composer_unsent(self) -> str:
-        """输入框里还留着什么（没发出去的附件 / 文字）；空串 = 输入框是空的。读不到时按空处理（不误判）。"""
+        """What is still in the composer (unsent attachments / text); empty string = empty. Unreadable counts as empty (no false positives)."""
         try:
             n = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
             t = int(self.page.js("(document.querySelector('textarea')||{value:''}).value.length") or 0)
@@ -2384,19 +2385,19 @@ class MuseEngine:
         return ", ".join(parts)
 
     def _click_send(self) -> str:
-        """只点当前输入框的发送按钮（不重新填字），不把点击等同于上游送达。"""
+        """Only click the current composer's send button (no refill); a click is not proof of upstream delivery."""
         try:
             return str(self.page.js(self._CLICK_SEND_JS))
         except Exception:  # noqa: BLE001
             return "error"
 
-    # ---------------- 等待生成 ----------------
+    # ---------------- Wait for generation ----------------
     def _last_attachment(self) -> dict | None:
         atts = self.attachments()
         return atts[-1] if atts else None
 
     def _scroll_bottom(self):
-        """滚到聊天底部。优先定位已知滚动容器，避免每次轮询遍历整棵 DOM 树。"""
+        """Scroll to the bottom of the chat. Prefer the known scroll container to avoid walking the whole DOM on each poll."""
         try:
             self.page.js(
                 "(function(){"
@@ -2438,7 +2439,7 @@ class MuseEngine:
             time.sleep(0.6)
             self._scroll_bottom()
             atts = self.attachments()
-            # 严格按期望类型挑选附件，绝不接受跨模态兜底（如将视频请求降级为图片封面）
+            # Pick attachments strictly by expected type; never fall back across modalities (e.g. a video request downgraded to a cover image)
             matching_atts = []
             for a in atts:
                 tid = (a.get("tid") or "").lower()
@@ -2448,12 +2449,12 @@ class MuseEngine:
                 v_src = a.get("vSrc") or ""
                 poster_src = a.get("posterSrc") or a.get("iSrc") or ""
                 if expect == "video":
-                    # tid 含 "video" 不足以命中：muse 会先把 data-testid 标成
-                    # ...-presentation-video，此时 <video> 可能尚未挂上，_ATT_JS 的
-                    # primary = v || img 会退回封面 img，src/w/h 全是静帧。
-                    # 只认真正的视频源（vSrc / hasVideo / 视频扩展名）。
-                    # 2026-12-13 起新版页面在聊天里只画封面（data-hatch-video-wrapper，
-                    # <video> 要点开查看器才挂载）：这类附件先收为候选，真源由查看器取。
+                    # "video" in the tid is not enough: muse first marks data-testid as
+                    # ...-presentation-video while <video> may not be mounted yet, so _ATT_JS's
+                    # primary = v || img falls back to the cover img, and src/w/h are all the still frame.
+                    # Only accept a real video source (vSrc / hasVideo / video extension).
+                    # Since 2026-12-13 the new page only draws a cover in chat (data-hatch-video-wrapper;
+                    # <video> mounts only after opening the viewer): take these as candidates and fetch the real source in the viewer.
                     is_match = (
                         has_video
                         or bool(v_src)
@@ -2471,7 +2472,7 @@ class MuseEngine:
                 v_src = att.get("vSrc") or ""
                 w = att.get("w", 0) or 0
                 h = att.get("h", 0) or 0
-                # 视频任务决不能拿封面图片（src 为 blob:/https: 静帧）当成品返回
+                # A video task must never return the cover image (a blob:/https: still) as the result
                 check_src = (v_src if v_src else (src if src.endswith((".mp4", ".webm", ".mov")) else "")) if expect == "video" else src
                 if check_src and check_src not in baseline_sources:
                     if w > 0 and h > 0:
@@ -2485,7 +2486,7 @@ class MuseEngine:
                 elif (expect == "video" and not check_src and att.get("videoWrapper")
                       and src and src not in baseline_sources
                       and time.time() >= viewer_retry_at):
-                    # 聊天里只有封面：点开查看器取真正的 <video> 源，绝不拿封面冒充成品。
+                    # Only a cover in chat: open the viewer for the real <video> source; never pass the cover off as the result.
                     viewer_retry_at = time.time() + 20.0
                     resolved = self._open_video_viewer(src)
                     if resolved:
@@ -2505,7 +2506,7 @@ class MuseEngine:
                     var lastTxt = bs.length ? (bs[bs.length-1].innerText||'').trim() : '';
                     var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
                         || document.querySelector('button[aria-label*="Stop" i]')
-                        || document.querySelector('button[aria-label*="停止"]'));
+                        || document.querySelector('button[aria-label*="\u505c\u6b62"]'));
                     var tail = document.body ? (document.body.innerText||'').slice(-1200) : '';
                     return JSON.stringify({cnt: bs.length, txt: lastTxt, stop: hasStop, tail: tail,
                         path: location.pathname || '', href: location.href || ''});
@@ -2535,27 +2536,27 @@ class MuseEngine:
                     except Exception:
                         pass
 
-            # COOL AI 2026-11-08：发出 25 秒后模型毫无回复、输入框里还留着附件 / 文字 = 这条消息没发出去。
-            # 补点一次发送；60 秒仍没发出就报错，交给外层换号重试（以前要干等到总超时 10 分钟）。
+            # COOL AI 2026-11-08: 25s after sending, no reply at all and attachments / text still in the composer = the message never left.
+            # Click send once more; if still unsent after 60s, raise so the caller retries on another account (previously it waited for the 10-minute timeout).
             if elapsed > 25.0 and cur_cnt == base_agent_cnt:
                 unsent = self._composer_unsent()
                 if unsent and not resent:
                     resent = True
-                    log.warning("提示词发出 %.0f 秒后仍在输入框（%s），补点一次发送", elapsed, unsent)
+                    log.warning("prompt still in the composer %.0fs after sending (%s), clicking send again", elapsed, unsent)
                     self._click_send()
                 elif unsent and elapsed > 60.0:
                     raise MuseGenerationError("Prompt remained unsent in composer (%s), switching account" % unsent)
 
-            if re.search(r"额度不足|积分不足|out of credits|达到上限|token limit", tail, re.I):
+            if re.search(r"\u989d\u5ea6\u4e0d\u8db3|\u79ef\u5206\u4e0d\u8db3|out of credits|\u8fbe\u5230\u4e0a\u9650|token limit", tail, re.I):
                 raise MuseQuotaExhaustedError("Account quota exhausted")
             # A Stop button is also shown for messages never acknowledged by the gateway.
             if elapsed > 30.0 and cur_cnt == base_agent_cnt and re.search(
-                    r"Still sending|Delivery not confirmed|正在发送|未确认送达", tail, re.I):
+                    r"Still sending|Delivery not confirmed|\u6b63\u5728\u53d1\u9001|\u672a\u786e\u8ba4\u9001\u8fbe", tail, re.I):
                 raise MuseGenerationError("Prompt delivery not confirmed by Muse, retrying")
 
-            # 新版 muse 在会话没有 MuseGate 视频连接时，助手会只回一段文字并给出选项
-            # （「等 Muse 通道可用再生成…」/「仅本次改用内置通道生成…」），不点就永远等不到附件。
-            # 视频任务里自动点「内置通道」，点了之后继续等真正的视频。
+            # The new muse, when the session has no MuseGate video connection, replies with text only and offers options
+            # (wait for the Muse channel, or use the built-in channel this once); without a click no attachment ever arrives.
+            # For video tasks, click the built-in channel option and keep waiting for the real video.
             if (expect == "video" and option_clicks < 3 and cur_cnt > base_agent_cnt
                     and cur_txt and not has_stop and len(atts) <= base_att_cnt
                     and not self._media_quota_exhausted(cur_txt)):
@@ -2571,7 +2572,7 @@ class MuseEngine:
                         option_txt, option_stable = "", 0
                         last_txt, txt_stable = "", 0
                         refusal_last, refusal_stable = "", 0
-                        log.info("【视频通道】助手只回了文字并给出通道选项，已自动点击: %s", clicked)
+                        log.info("[Video channel] assistant replied with text and channel options only, auto-clicked: %s", clicked)
             else:
                 option_txt, option_stable = "", 0
 
@@ -2590,7 +2591,7 @@ class MuseEngine:
 
             if cur_cnt > base_agent_cnt and cur_txt and not has_stop and len(atts) <= base_att_cnt:
                 # Fast-fail when Muse explicitly says this account's rolling quota is exhausted
-                # (including "额度恢复后自动生成" which would otherwise stall 600s).
+                # (including "will generate once quota recovers", which would otherwise stall 600s).
                 if self._media_quota_exhausted(cur_txt):
                     if cur_txt == quota_last:
                         quota_stable += 1
@@ -2630,10 +2631,10 @@ class MuseEngine:
                 raise MuseGenerationError("Muse did not start video thread, aborted early")
         return None
 
-    # ---------------- 视频查看器 / 通道选项 ----------------
-    # 2026-12-13 起 muse 聊天里的视频附件只画封面（data-hatch-video-ready="false"，
-    # 里面只有 <img>），<video> 要点开查看器（role=dialog）才挂载。封面绝不能当成品交付，
-    # 所以这里点开查看器、等对话框里出现真正可播放的 <video> 再返回它的源。
+    # ---------------- Video viewer / channel options ----------------
+    # Since 2026-12-13 muse chat video attachments only draw a cover (data-hatch-video-ready="false",
+    # with just an <img> inside); <video> mounts only in the viewer (role=dialog). A cover must never be delivered,
+    # so open the viewer, wait for a really playable <video> in the dialog, then return its source.
     _OPEN_VIDEO_VIEWER_JS = r"""(function(src){
       var img=[...document.querySelectorAll('img')].find(function(m){return (m.currentSrc||m.src||'')===src;});
       if(!img) return 'no-poster';
@@ -2648,7 +2649,7 @@ class MuseEngine:
       document.querySelectorAll('video').forEach(function(v){
         var s=v.currentSrc||v.src||'';
         if(!s||stale.indexOf(s)!==-1) return;
-        // 只认查看器对话框里的视频：聊天缩略图和侧栏历史预览里的 <video> 都不算
+        // Only videos inside the viewer dialog count: <video> in chat thumbnails or sidebar history previews does not
         if(!v.closest('[role=dialog],[aria-modal=true]')) return;
         if(!(v.videoWidth>0)||!(v.videoHeight>0)) return;
         if(!(v.duration>0)||!isFinite(v.duration)) return;
@@ -2664,10 +2665,10 @@ class MuseEngine:
     )
 
     def _open_video_viewer(self, poster_src: str, timeout: float = 25.0) -> dict | None:
-        """点开视频封面，在查看器里等真正可播放的 <video>；取不到就关掉查看器返回 None。"""
+        """Open the video cover and wait for a playable <video> in the viewer; close it and return None if unavailable."""
         if not self.page:
             return None
-        # 上一个任务若残留了查看器，它里面的旧视频不算本次结果
+        # A viewer left over from the previous task holds an old video that is not this result
         try:
             stale_raw = self.page.js(self._DIALOG_VIDEO_SRCS_JS)
             stale = json.loads(stale_raw) if stale_raw else []
@@ -2678,7 +2679,7 @@ class MuseEngine:
         except Exception as exc:  # noqa: BLE001
             opened = "error: %s" % type(exc).__name__
         if opened != "clicked":
-            log.warning("视频附件只有封面，没能打开查看器（%s）", opened)
+            log.warning("video attachment is only a cover and the viewer did not open (%s)", opened)
             return None
         best, stable = None, 0
         deadline = time.time() + timeout
@@ -2695,11 +2696,11 @@ class MuseEngine:
                 stable += 1
             else:
                 best, stable = cur, 0
-            if stable >= 2:     # 同一个视频源稳定出现约 1 秒：已可取回
+            if stable >= 2:     # same video source stable for about 1s: ready to fetch
                 break
         if not best:
             self._close_viewer()
-            log.warning("查看器里没有出现可播放的视频，继续等待")
+            log.warning("no playable video appeared in the viewer, still waiting")
             return None
         return best
 
@@ -2715,10 +2716,10 @@ class MuseEngine:
         var t=txt(e);
         if(!t||t.length>160) return false;
         if(!e.getClientRects().length) return false;
-        if(/MuseGate|不接|没接|待生成清单|拒绝|不要用|不用内置|额度恢复|耗尽|用完/.test(t)) return false;
-        return /内置|built[-\s]?in/i.test(t);
+        if(/MuseGate|\u4e0d\u63a5|\u6ca1\u63a5|\u5f85\u751f\u6210\u6e05\u5355|\u62d2\u7edd|\u4e0d\u8981\u7528|\u4e0d\u7528\u5185\u7f6e|\u989d\u5ea6\u6062\u590d|\u8017\u5c3d|\u7528\u5b8c/.test(t)) return false;
+        return /\u5185\u7f6e|built[-\s]?in/i.test(t);
       });
-      // 只点最深的命中元素，避免点到包住选项的大容器
+      // Click only the deepest match, not a large container wrapping the options
       var best=hits.filter(function(e){return !hits.some(function(o){return o!==e&&e.contains(o);});})[0];
       if(!best) return '';
       if(best.disabled||best.getAttribute('aria-disabled')==='true') return 'disabled';
@@ -2734,12 +2735,12 @@ class MuseEngine:
         "var lastTxt=bs.length?(bs[bs.length-1].innerText||''):'';"
         "var stop=!!(document.querySelector('[data-testid=\"hatch-composer-stop-button\"]')"
         "||document.querySelector('button[aria-label*=\"Stop\" i]')"
-        "||document.querySelector('button[aria-label*=\"停止\"]'));"
+        "||document.querySelector('button[aria-label*=\"\u505c\u6b62\"]'));"
         "return JSON.stringify({cnt:bs.length,len:lastTxt.length,stop:stop});})()"
     )
 
     def _click_builtin_option(self) -> str:
-        """助手气泡里出现「改用内置通道」类选项时点它；返回被点的文字，没有则返回空串。"""
+        """Click a "use the built-in channel" style option in the assistant bubble; returns the clicked text or an empty string."""
         if not self.page:
             return ""
         try:
@@ -2761,7 +2762,7 @@ class MuseEngine:
         except Exception:  # noqa: BLE001
             after = before
         if after == before and info.get("x") is not None:
-            # JS click 没触发 React 事件：按坐标补一次真实鼠标点击
+            # The JS click did not fire a React event: add a real mouse click at the coordinates
             try:
                 for kind in ("mousePressed", "mouseReleased"):
                     self.page.send("Input.dispatchMouseEvent",
@@ -2770,7 +2771,7 @@ class MuseEngine:
             except Exception as exc:  # noqa: BLE001
                 log.debug("builtin option real click: %s", exc)
             time.sleep(1.0)
-        return label or "内置通道"
+        return label or "built-in channel"
 
     @staticmethod
     def _clean_model_text(text: str, limit: int = 240) -> str:
@@ -2780,12 +2781,13 @@ class MuseEngine:
         clean = re.sub(r"\s+", " ", clean).strip()
         return clean[:limit]
 
+    # Escaped Chinese below matches muse.ai replies and buttons (quota, pending, failure, busy, refusal).
     _QUOTA_EXHAUSTED_RE = re.compile(
-        r"(?:(?:滚动\s*24\s*小时|近\s*7\s*天|7\s*天内?|本周|每周)[^。！？!?\n]{0,40}(?:已耗尽|耗尽|已用完|用完|用尽|已?达到?上限|上限|已满|不足|限额|耗尽周期|同一额度周期|没法|无法|不能|没能|恢复后)|"
-        r"(?:视频|内置视频|图片|媒体|生成)?(?:通道|额度|配额|限额|积分)[^。！？!?\n]{0,24}(?:已耗尽|已用完|用尽|已?达到?上限|已满|不足|仍在耗尽周期)|"
-        r"额度恢复后(?:再|自动)?(?:生成|交付|重试|处理)|"
-        r"(?:今日|今天|24\s*小时|每日|每天|近\s*7\s*天|7\s*天|本周|每周)[^。！？!?\n]{0,18}(?:额度|配额|次数|限额)[^。！？!?\n]{0,14}(?:耗尽|用完|已?达到?上限|上限|已满|不足)|"
-        r"返回了?限额|仍在耗尽周期|仍在同一额度周期|没有重复探额度|不再重复探额度|"
+        r"(?:(?:\u6eda\u52a8\s*24\s*\u5c0f\u65f6|\u8fd1\s*7\s*\u5929|7\s*\u5929\u5185?|\u672c\u5468|\u6bcf\u5468)[^\u3002\uff01\uff1f!?\n]{0,40}(?:\u5df2\u8017\u5c3d|\u8017\u5c3d|\u5df2\u7528\u5b8c|\u7528\u5b8c|\u7528\u5c3d|\u5df2?\u8fbe\u5230?\u4e0a\u9650|\u4e0a\u9650|\u5df2\u6ee1|\u4e0d\u8db3|\u9650\u989d|\u8017\u5c3d\u5468\u671f|\u540c\u4e00\u989d\u5ea6\u5468\u671f|\u6ca1\u6cd5|\u65e0\u6cd5|\u4e0d\u80fd|\u6ca1\u80fd|\u6062\u590d\u540e)|"
+        r"(?:\u89c6\u9891|\u5185\u7f6e\u89c6\u9891|\u56fe\u7247|\u5a92\u4f53|\u751f\u6210)?(?:\u901a\u9053|\u989d\u5ea6|\u914d\u989d|\u9650\u989d|\u79ef\u5206)[^\u3002\uff01\uff1f!?\n]{0,24}(?:\u5df2\u8017\u5c3d|\u5df2\u7528\u5b8c|\u7528\u5c3d|\u5df2?\u8fbe\u5230?\u4e0a\u9650|\u5df2\u6ee1|\u4e0d\u8db3|\u4ecd\u5728\u8017\u5c3d\u5468\u671f)|"
+        r"\u989d\u5ea6\u6062\u590d\u540e(?:\u518d|\u81ea\u52a8)?(?:\u751f\u6210|\u4ea4\u4ed8|\u91cd\u8bd5|\u5904\u7406)|"
+        r"(?:\u4eca\u65e5|\u4eca\u5929|24\s*\u5c0f\u65f6|\u6bcf\u65e5|\u6bcf\u5929|\u8fd1\s*7\s*\u5929|7\s*\u5929|\u672c\u5468|\u6bcf\u5468)[^\u3002\uff01\uff1f!?\n]{0,18}(?:\u989d\u5ea6|\u914d\u989d|\u6b21\u6570|\u9650\u989d)[^\u3002\uff01\uff1f!?\n]{0,14}(?:\u8017\u5c3d|\u7528\u5b8c|\u5df2?\u8fbe\u5230?\u4e0a\u9650|\u4e0a\u9650|\u5df2\u6ee1|\u4e0d\u8db3)|"
+        r"\u8fd4\u56de\u4e86?\u9650\u989d|\u4ecd\u5728\u8017\u5c3d\u5468\u671f|\u4ecd\u5728\u540c\u4e00\u989d\u5ea6\u5468\u671f|\u6ca1\u6709\u91cd\u590d\u63a2\u989d\u5ea6|\u4e0d\u518d\u91cd\u590d\u63a2\u989d\u5ea6|"
         r"(?:rolling\s*24[\s-]*h(?:our)?|daily|24[\s-]*h(?:our)?|7[\s-]*days?|last\s*7\s*days?|weekly)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
         r"(?:video\s*)?(?:quota|limit|allowance)\s*(?:for\s*the\s*)?(?:last\s*7\s*days?|past\s*7\s*days?|past\s*24\s*hours?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
         r"quota\s*(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
@@ -2803,9 +2805,9 @@ class MuseEngine:
         clean = cls._clean_model_text(text, limit=2000)
         if not clean or not cls._QUOTA_EXHAUSTED_RE.search(clean):
             return False
-        if re.search(r"近\s*7\s*天|7\s*天|last\s*7\s*days?|7[\s-]*days?|weekly|滚动\s*24\s*小时|24\s*小时|24h|rolling\s*24|daily", clean, re.I):
+        if re.search(r"\u8fd1\s*7\s*\u5929|7\s*\u5929|last\s*7\s*days?|7[\s-]*days?|weekly|\u6eda\u52a8\s*24\s*\u5c0f\u65f6|24\s*\u5c0f\u65f6|24h|rolling\s*24|daily", clean, re.I):
             return True
-        return len(clean) >= 60 or any(ch in clean for ch in ("。", "！", "\n")) or ". " in clean
+        return len(clean) >= 60 or any(ch in clean for ch in ("\u3002", "\uff01", "\n")) or ". " in clean
 
     @classmethod
     def _media_status_pending(cls, text: str) -> bool:
@@ -2813,8 +2815,8 @@ class MuseEngine:
         if cls._media_quota_exhausted(text):
             return False
         if re.search(
-                r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|"
-                r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|"
+                r"(?:\u672a|\u6ca1(?:\u6709)?|\u65e0\u6cd5|\u4e0d\u80fd|\u672a\u80fd)[^\u3002\uff01\uff1f!?\n]{0,16}(?:\u751f\u6210|\u5236\u4f5c|\u63d0\u4f9b|\u5b8c\u6210)|"
+                r"(?:\u751f\u6210|\u5236\u4f5c|\u6e32\u67d3|\u5904\u7406)[^\u3002\uff01\uff1f!?\n]{0,12}(?:\u5931\u8d25|\u672a\u6210\u529f)|"
                 r"\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}"
                 r"(?:generated|created|completed|ready)|"
                 r"\b(?:no|without)\s+(?:video|clip|image|picture|animation)\b"
@@ -2827,36 +2829,36 @@ class MuseEngine:
         return bool(re.search(
             r"\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|"
             r"generated\s+.*image|verified\s+generated|artifact|"
-            r"(?:开始|正在|已在|正在为你|已提交|已经开始|直接)(?:为你)?(?:生成|制作|渲染|处理)|"
-            r"(?:已(?:按|以|用|收到)|正在(?:按|以|用|为)|我(?:来|直接)?(?:按|以|用)|按这张)[^。！？!?\n]{0,48}(?:生成|制作|渲染)(?!提示词|文案|脚本|大纲|分镜|清单|列表)(?![^。！？!?\n]{0,16}[？?])|"
-            r"(?:生成|渲染|制作)完成后(?:我会|将|直接)?(?:发|发送|传|提供|交付)|"
+            r"(?:\u5f00\u59cb|\u6b63\u5728|\u5df2\u5728|\u6b63\u5728\u4e3a\u4f60|\u5df2\u63d0\u4ea4|\u5df2\u7ecf\u5f00\u59cb|\u76f4\u63a5)(?:\u4e3a\u4f60)?(?:\u751f\u6210|\u5236\u4f5c|\u6e32\u67d3|\u5904\u7406)|"
+            r"(?:\u5df2(?:\u6309|\u4ee5|\u7528|\u6536\u5230)|\u6b63\u5728(?:\u6309|\u4ee5|\u7528|\u4e3a)|\u6211(?:\u6765|\u76f4\u63a5)?(?:\u6309|\u4ee5|\u7528)|\u6309\u8fd9\u5f20)[^\u3002\uff01\uff1f!?\n]{0,48}(?:\u751f\u6210|\u5236\u4f5c|\u6e32\u67d3)(?!\u63d0\u793a\u8bcd|\u6587\u6848|\u811a\u672c|\u5927\u7eb2|\u5206\u955c|\u6e05\u5355|\u5217\u8868)(?![^\u3002\uff01\uff1f!?\n]{0,16}[\uff1f?])|"
+            r"(?:\u751f\u6210|\u6e32\u67d3|\u5236\u4f5c)\u5b8c\u6210\u540e(?:\u6211\u4f1a|\u5c06|\u76f4\u63a5)?(?:\u53d1|\u53d1\u9001|\u4f20|\u63d0\u4f9b|\u4ea4\u4ed8)|"
             r"(?:start(?:ed|ing)?|working\s+on|generating|rendering)\s+(?:your\s+|the\s+)?(?:video|clip|image|animation)|"
             r"(?:i['’]?ll|will)\s+(?:send|post|share|deliver)\s+(?:the\s+)?(?:finished\s+|final\s+)?(?:video|clip|image)|"
-            r"(?:^|[。.!！\n])\s*我?已经?按照?[^，,。.!！？?；;\n]{1,48}(?:作为|用作)"
-            r"(?:第一帧|首帧)(?:参考图)?(?:生成了?|开始生成)(?:视频)?(?=\s*(?:[，,。.!！；;]|$))|"
-            r"^(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)(?:[，。！\s]|$)|"
-            r"(?:视频|影片|短片|图片|图像)[^。！？!?\n]{0,40}"
-            r"(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成)|已(?:经)?完成|做好了)|"
-            r"(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)"
-            r"[^。！？!?\n]{0,32}(?:视频|影片|短片|图片|图像)|"
+            r"(?:^|[\u3002.!\uff01\n])\s*\u6211?\u5df2\u7ecf?\u6309\u7167?[^\uff0c,\u3002.!\uff01\uff1f?\uff1b;\n]{1,48}(?:\u4f5c\u4e3a|\u7528\u4f5c)"
+            r"(?:\u7b2c\u4e00\u5e27|\u9996\u5e27)(?:\u53c2\u8003\u56fe)?(?:\u751f\u6210\u4e86?|\u5f00\u59cb\u751f\u6210)(?:\u89c6\u9891)?(?=\s*(?:[\uff0c,\u3002.!\uff01\uff1b;]|$))|"
+            r"^(?:\u5df2(?:\u7ecf)?(?:\u6210\u529f)?\u751f\u6210|\u751f\u6210\u597d\u4e86|\u751f\u6210\u5b8c\u6bd5|\u5df2\u5b8c\u6210|\u505a\u597d\u4e86)(?:[\uff0c\u3002\uff01\s]|$)|"
+            r"(?:\u89c6\u9891|\u5f71\u7247|\u77ed\u7247|\u56fe\u7247|\u56fe\u50cf)[^\u3002\uff01\uff1f!?\n]{0,40}"
+            r"(?:\u5df2(?:\u7ecf)?(?:\u6210\u529f)?\u751f\u6210|\u751f\u6210(?:\u6210\u529f|\u597d\u4e86|\u5b8c\u6bd5|\u5b8c\u6210)|\u5df2(?:\u7ecf)?\u5b8c\u6210|\u505a\u597d\u4e86)|"
+            r"(?:\u5df2(?:\u7ecf)?(?:\u6210\u529f)?\u751f\u6210|\u751f\u6210\u597d\u4e86|\u751f\u6210\u5b8c\u6bd5|\u5df2\u5b8c\u6210|\u505a\u597d\u4e86)"
+            r"[^\u3002\uff01\uff1f!?\n]{0,32}(?:\u89c6\u9891|\u5f71\u7247|\u77ed\u7247|\u56fe\u7247|\u56fe\u50cf)|"
             r"\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}"
             r"\b(?:generated|created|rendered|completed|ready)\b|"
             r"\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}"
             r"\b(?:video|clip|image|picture|animation)\b", text, re.I))
 
     # Muse's agent reports its own media-backend outages in prose, e.g.
-    # "视频服务那边暂时过载了（503）" / "视频生成服务暂时不可用" / "video service is overloaded".
+    # "video service is temporarily overloaded (503)" / "video generation service unavailable" / "video service is overloaded".
     _SERVICE_BUSY_RE = re.compile(
-        r"(?:\b50[234]\b|过载|超载|繁忙|拥挤|"
-        r"(?:服务|接口|后端|那边)[^。！？!?\n]{0,12}(?:暂时)?(?:不可用|无法使用|出错|返回(?:了)?(?:错误|不可用))|"
-        r"暂时不可用|暂不可用|"
+        r"(?:\b50[234]\b|\u8fc7\u8f7d|\u8d85\u8f7d|\u7e41\u5fd9|\u62e5\u6324|"
+        r"(?:\u670d\u52a1|\u63a5\u53e3|\u540e\u7aef|\u90a3\u8fb9)[^\u3002\uff01\uff1f!?\n]{0,12}(?:\u6682\u65f6)?(?:\u4e0d\u53ef\u7528|\u65e0\u6cd5\u4f7f\u7528|\u51fa\u9519|\u8fd4\u56de(?:\u4e86)?(?:\u9519\u8bef|\u4e0d\u53ef\u7528))|"
+        r"\u6682\u65f6\u4e0d\u53ef\u7528|\u6682\u4e0d\u53ef\u7528|"
         r"\boverload(?:ed)?\b|\btemporarily unavailable\b|\bservice unavailable\b|"
         r"\b(?:service|server|backend)\b[^.\n]{0,40}\b(?:unavailable|down|busy|error)\b)",
         re.I)
     # Content/policy/region problems are not transient even if the reply also says "try again".
     _SERVICE_BUSY_EXCLUDE_RE = re.compile(
-        r"国家|地区|country|region|违规|政策|policy|安全|safety|不允许|not allowed|"
-        r"额度|积分|credits?\b|quota|上限|limit reached",
+        r"\u56fd\u5bb6|\u5730\u533a|country|region|\u8fdd\u89c4|\u653f\u7b56|policy|\u5b89\u5168|safety|\u4e0d\u5141\u8bb8|not allowed|"
+        r"\u989d\u5ea6|\u79ef\u5206|credits?\b|quota|\u4e0a\u9650|limit reached",
         re.I)
 
     @classmethod
@@ -2873,12 +2875,12 @@ class MuseEngine:
         if not text:
             return ""
         patterns = [
-            r"^(?:没生成成|视频没生成成功|视频未生成成功|视频生成失败)[^\n]{0,240}"
-            r"(?:国家|地区|country|region)[^\n]{0,160}(?:不支持|不可用|无法|not available|unavailable|not supported)",
+            r"^(?:\u6ca1\u751f\u6210\u6210|\u89c6\u9891\u6ca1\u751f\u6210\u6210\u529f|\u89c6\u9891\u672a\u751f\u6210\u6210\u529f|\u89c6\u9891\u751f\u6210\u5931\u8d25)[^\n]{0,240}"
+            r"(?:\u56fd\u5bb6|\u5730\u533a|country|region)[^\n]{0,160}(?:\u4e0d\u652f\u6301|\u4e0d\u53ef\u7528|\u65e0\u6cd5|not available|unavailable|not supported)",
             r"^(?:could not|couldn't|cannot|can't|unable to)[^\n]{0,120}video[^\n]{0,160}"
             r"(?:country|region|not available|unavailable|not supported)",
         ] if expect == "video" else [
-            r"^(?:图片没生成成功|图片未生成成功|图片生成失败|无法生成图片)",
+            r"^(?:\u56fe\u7247\u6ca1\u751f\u6210\u6210\u529f|\u56fe\u7247\u672a\u751f\u6210\u6210\u529f|\u56fe\u7247\u751f\u6210\u5931\u8d25|\u65e0\u6cd5\u751f\u6210\u56fe\u7247)",
             r"^(?:could not|couldn't|cannot|can't|unable to)[^\n]{0,120}image",
         ]
         for line in reversed((text or "").splitlines()):
@@ -2894,21 +2896,21 @@ class MuseEngine:
         if kind == "busy":
             return "Muse media service overloaded (503)"
         if kind == "quota" or cls._media_quota_exhausted(clean):
-            if re.search(r"近\s*7\s*天|7\s*天|last\s*7\s*days?|7[\s-]*days?|weekly", clean, re.I):
+            if re.search(r"\u8fd1\s*7\s*\u5929|7\s*\u5929|last\s*7\s*days?|7[\s-]*days?|weekly", clean, re.I):
                 return "7-day video limit reached"
-            if re.search(r"滚动\s*24\s*小时|24\s*小时|24h|rolling\s*24|daily", clean, re.I):
+            if re.search(r"\u6eda\u52a8\s*24\s*\u5c0f\u65f6|24\s*\u5c0f\u65f6|24h|rolling\s*24|daily", clean, re.I):
                 return "24h video limit reached"
             return "Video quota reached"
         if cls._media_service_busy(clean):
             return "Muse media service overloaded (503)"
-        if re.search(r"国家|地区|country|region", clean, re.I) and re.search(
-            r"不支持|不可用|无法|not available|unavailable|not supported", clean, re.I
+        if re.search(r"\u56fd\u5bb6|\u5730\u533a|country|region", clean, re.I) and re.search(
+            r"\u4e0d\u652f\u6301|\u4e0d\u53ef\u7528|\u65e0\u6cd5|not available|unavailable|not supported", clean, re.I
         ):
             return "Region or IP not supported by Muse"
-        if re.search(r"违规|政策|policy|safety|安全|不允许|not allowed", clean, re.I):
+        if re.search(r"\u8fdd\u89c4|\u653f\u7b56|policy|safety|\u5b89\u5168|\u4e0d\u5141\u8bb8|not allowed", clean, re.I):
             return "Prompt rejected by Muse content policy"
         if re.search(
-            r"(?:正在|已收到|收到|已开始|已按|我来按|全新文生视频|直接生成中)[^。]{0,60}(?:生成|制作|渲染|视频|brief|首帧)",
+            r"(?:\u6b63\u5728|\u5df2\u6536\u5230|\u6536\u5230|\u5df2\u5f00\u59cb|\u5df2\u6309|\u6211\u6765\u6309|\u5168\u65b0\u6587\u751f\u89c6\u9891|\u76f4\u63a5\u751f\u6210\u4e2d)[^\u3002]{0,60}(?:\u751f\u6210|\u5236\u4f5c|\u6e32\u67d3|\u89c6\u9891|brief|\u9996\u5e27)",
             clean,
             re.I,
         ):
@@ -2917,7 +2919,7 @@ class MuseEngine:
             return f"Muse returned text only: {clean[:140]}"
         return "Muse returned text only without media"
 
-    # ---------------- 取字节 ----------------
+    # ---------------- Fetch bytes ----------------
     _EXTRACT_JS = r"""
     (async function(src, expect){
       try{
@@ -2939,7 +2941,7 @@ class MuseEngine:
     })(%s, %s)
     """
 
-    # ---------------- 文本 / 代码对话 ----------------
+    # ---------------- Text / code chat ----------------
     _AGENT_TEXT_JS = (
         "(function(){"
         "var bs=[].slice.call(document.querySelectorAll("
@@ -2980,12 +2982,12 @@ class MuseEngine:
         "var txt=nonEmpty.length?(nonEmpty[nonEmpty.length-1].innerText||'').trim():'';"
         "var stop=!!(document.querySelector('[data-testid=\"hatch-composer-stop-button\"]')"
         "||document.querySelector('button[aria-label*=\"Stop\" i]')"
-        "||document.querySelector('button[aria-label*=\"停止\"]'));"
+        "||document.querySelector('button[aria-label*=\"\u505c\u6b62\"]'));"
         "return JSON.stringify({cnt:nonEmpty.length,total:bs.length,txt:txt,stop:stop});})()"
     )
 
     def _agent_text(self) -> str:
-        """最后一个助手气泡的文本（取不到就返回空串）。"""
+        """Text of the last assistant bubble (empty string if unavailable)."""
         try:
             return (self.page.js(self._AGENT_TEXT_JS) or "").strip()
         except Exception:  # noqa: BLE001
@@ -3042,10 +3044,10 @@ class MuseEngine:
                     session_id: str | None = None, baseline_seq: int = 0,
                     turn_meta: dict | None = None,
                     attachments: list[dict] | None = None):
-        """发一条消息，流式 yield 增量文本。
+        """Send one message and yield incremental text.
 
-        reference_images / attachments 非空时先把附件传进输入框（复用生图的参考素材管线），
-        回复结束/中断后清理临时文件；纯文本调用保持原路径、零额外开销。
+        If reference_images / attachments is non-empty they are uploaded to the composer first (same pipeline as image generation)
+        and temp files are removed after the reply ends or is interrupted; plain text calls keep the original path with no overhead.
         """
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
         refs = list(reference_images or [])
@@ -3089,7 +3091,7 @@ class MuseEngine:
                     or (stop_event is not None and stop_event.is_set())
                 ):
                     raise MuseGenerationError(str(exc)) from None
-                log.warning("【Noise 对话回退浏览器】%s", exc)
+                log.warning("[Noise chat falling back to browser] %s", exc)
                 if not self.browser:
                     self.start()
         if not self.browser and getattr(self.ensure_page, "__func__", None) is MuseEngine.ensure_page:
@@ -3107,7 +3109,7 @@ class MuseEngine:
             else:
                 skipped_atts += 1
         if skipped_atts:
-            log.warning("【浏览器回退】跳过 %d 个不支持的附件类型", skipped_atts)
+            log.warning("[Browser fallback] skipping %d unsupported attachment types", skipped_atts)
         upload = self._attach_images(browser_refs) if browser_refs else None
         try:
             for chunk in self._chat_stream_turn(prompt, timeout, stop_event):
@@ -3141,7 +3143,7 @@ class MuseEngine:
         sent, last, stable = "", None, 0
         got_first = False
 
-        # 1. 等待助手生成并开始吐字（高频 60ms 采样，捕获到首批增量文字瞬间 yield 出去）
+        # 1. Wait for the assistant to start typing (sample every 60ms and yield the first chunk immediately)
         while time.time() < first_token_deadline:
             if stop_event is not None and stop_event.is_set():
                 return
@@ -3168,7 +3170,7 @@ class MuseEngine:
         if not got_first:
             raise MuseGenerationError("Timed out waiting for first reply token")
 
-        # 2. 持续捕获增量文本
+        # 2. Keep capturing incremental text
         while time.time() < deadline:
             if stop_event is not None and stop_event.is_set():
                 return
@@ -3185,10 +3187,10 @@ class MuseEngine:
                 last, stable = cur, 0
             else:
                 stable += 1
-                # Stop 按钮消失说明前端生成结束；放宽至连续 10 次（约 0.6s）消抖，避免多气泡切换瞬间误断流 (#85)
+                # Stop button gone means the frontend finished; require 10 consecutive samples (~0.6s) so a bubble switch does not cut the stream (#85)
                 if not has_stop and stable >= 10:
                     return
-                # Stop 按钮仍在时助手可能处于后台检索/多阶段思考，允许等待至 stable >= 1500（约 90s，总时长仍受 deadline 约束）(#85)
+                # While Stop is shown the assistant may be searching or thinking in stages: allow up to stable >= 1500 (~90s, still bounded by the deadline) (#85)
                 if has_stop and stable >= 1500:
                     return
 
@@ -3196,7 +3198,7 @@ class MuseEngine:
 
     def chat(self, cookies: dict, prompt: str, expires: dict | None = None,
              timeout: int | None = None, account_id: str | None = None) -> str:
-        """发一条消息，返回完整回复文本（非流式）。"""
+        """Send one message and return the full reply text (non-streaming)."""
         out = ""
         for chunk in self.chat_stream(cookies, prompt, expires, timeout, account_id=account_id):
             out += chunk
@@ -3217,10 +3219,10 @@ class MuseEngine:
             time.sleep(2)
         raise MuseGenerationError(f"Failed to download generated media: {last}")
 
-    # ---------------- 原图（#62）----------------
-    # muse.ai 2026-11-19 起聊天气泡里只画一张约 498px 宽的缩略图（blob:，usage=thumbnail），
-    # 原图要等用户点开图片查看器时才经网关取回。图片任务在这里点开查看器、取更大的那张，再关掉。
-    # 只对看起来是缩略图的结果做（长边 < 1000）；查看器打不开或没有更大的图就退回缩略图并记日志。
+    # ---------------- Original image (#62) ----------------
+    # Since muse.ai 2026-11-19 the chat bubble draws only a ~498px thumbnail (blob:, usage=thumbnail);
+    # the original is fetched through the gateway only when the user opens the image viewer. Image tasks open it, take the larger one and close it.
+    # Only for results that look like thumbnails (long side < 1000); if the viewer fails or has nothing larger, keep the thumbnail and log it.
     _OPEN_VIEWER_JS = r"""(function(src){
       var img=[...document.querySelectorAll('img')].find(function(m){return (m.currentSrc||m.src||'')===src;});
       if(!img) return 'no-thumbnail';
@@ -3259,7 +3261,7 @@ class MuseEngine:
         except Exception as exc:  # noqa: BLE001
             opened = "error: %s" % type(exc).__name__
         if opened != "clicked":
-            log.warning("图片只有 %sx%s 缩略图，没能打开查看器取原图（%s），先返回缩略图", w, h, opened)
+            log.warning("image is only a %sx%s thumbnail and the viewer did not open for the original (%s), returning the thumbnail", w, h, opened)
             return None
         best, stable = None, 0
         deadline = time.time() + timeout
@@ -3279,23 +3281,23 @@ class MuseEngine:
             if stable >= 2:     # the same larger picture for about a second: fully loaded
                 break
         if not best:
-            log.warning("查看器里没有出现比 %sx%s 更大的图片，先返回缩略图", w, h)
+            log.warning("no image larger than %sx%s appeared in the viewer, returning the thumbnail", w, h)
         return best
 
     _CLOSE_VIEWER_BTN_JS = (
         "(function(){var d=document.querySelector('[role=dialog],[aria-modal=true]');"
         "if(!d)return 'none';"
         "var b=d.querySelector('button[aria-label=\"Close\" i],button[aria-label*=\"close\" i],"
-        "button[aria-label*=\"关闭\"]');"
+        "button[aria-label*=\"\u5173\u95ed\"]');"
         "if(!b)return 'no-button';b.click();return 'clicked';})()"
     )
     _DIALOG_OPEN_JS = "!!document.querySelector('[role=dialog],[aria-modal=true]')"
 
     def _close_viewer(self):
-        """关掉媒体查看器。
+        """Close the media viewer.
 
-        视频查看器（data-hatch-media-lightbox）只认真实按键：JS 合成的 Escape 对它无效，
-        所以先点对话框里的 Close，没关掉再补一次真实 Escape 键，最后才退回旧的合成事件。
+        The video viewer (data-hatch-media-lightbox) only accepts real key presses: a synthetic JS Escape does nothing,
+        so click Close in the dialog first, then send a real Escape key, and only then fall back to the old synthetic event.
         """
         if not self.page:
             return
@@ -3327,7 +3329,7 @@ class MuseEngine:
         except Exception:  # noqa: BLE001
             pass
 
-    # ---------------- 下载兜底 ----------------
+    # ---------------- Download fallback ----------------
     def _download_fallback(self, src: str, timeout: int = 180) -> str | None:
         directory = self.download_dir
         before = set(os.listdir(directory))
@@ -3340,7 +3342,7 @@ class MuseEngine:
             if(!node) return 'none';
             node=node.closest('[class*="group/widget-presentation"]')||node;
             var b=[...node.querySelectorAll('button,[role=button]')]
-                .find(x=>/下载|保存|download/i.test(x.getAttribute('aria-label')||''));
+                .find(x=>/\u4e0b\u8f7d|\u4fdd\u5b58|download/i.test(x.getAttribute('aria-label')||''));
             if(!b) return 'none';
             b.click();return 'ok';
         })(%s)""" % json.dumps(src))
@@ -3539,13 +3541,13 @@ class MuseEngine:
         raise MuseGenerationError("Chat attachment must be a URL, Data URL, local file, or valid Base64")
 
     def _clear_attachments(self):
-        """清除聊天输入框里遗留的附件缩略图（兼容中/英文 UI）。"""
+        """Clear leftover attachment thumbnails in the composer (Chinese and English UI)."""
         try:
             self.page.js(
                 "(function(){"
                 "var btns=Array.from(document.querySelectorAll('button[aria-label]')).filter(function(b){"
                 "var al=b.getAttribute('aria-label')||'';"
-                "return /remove\\s*attachment|移除附件|删除附件|移除|删除/i.test(al);"
+                "return /remove\\s*attachment|\u79fb\u9664\u9644\u4ef6|\u5220\u9664\u9644\u4ef6|\u79fb\u9664|\u5220\u9664/i.test(al);"
                 "});"
                 "btns.forEach(function(b){b.click();});"
                 "Array.from(document.querySelectorAll('input[type=\"file\"]')).forEach(function(inp){inp.value='';});"
@@ -3555,9 +3557,9 @@ class MuseEngine:
         except Exception:
             pass
 
-    # 新版 muse 页面已没有 hatch-composer-placeholder-overlay，也不包 <form>：
-    # 输入框所在容器是 textarea 往上第二层，附件的「Remove attachment」按钮在那里。
-    # 旧结构（overlay / form）优先，新结构从 textarea 逐级向上找最近的一层。
+    # The new muse page has no hatch-composer-placeholder-overlay and no <form>:
+    # the composer container is two levels above the textarea, where the "Remove attachment" buttons live.
+    # Old structures (overlay / form) first; the new one walks up from the textarea to the nearest level.
     _COMPOSER_ROOTS_JS = """
         function __composerRoots(){
             var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
@@ -3584,7 +3586,7 @@ class MuseEngine:
     })()"""
 
     _ATTACHED_COUNT_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
-        var rx = /remove\\s*attachment|移除附件|删除附件/i;
+        var rx = /remove\\s*attachment|\u79fb\u9664\u9644\u4ef6|\u5220\u9664\u9644\u4ef6/i;
         var bubble = '[class*=chat-user-bubble], [class*="group/msg"], [class*=hatch-chat-groupable-bubble]';
         var roots = __composerRoots();
         for (var r of roots) {
@@ -3597,7 +3599,7 @@ class MuseEngine:
     })()"""
 
     def _set_input_files(self, paths: list[str]):
-        """用 CDP 直接把磁盘文件交给上传控件（大视频不再经 base64 注入页面）。"""
+        """Hand disk files straight to the upload control via CDP (large videos no longer go through base64 page injection)."""
         res = self.page.send("Runtime.evaluate", {
             "expression": self._FILE_INPUT_JS, "returnByValue": False})
         object_id = (res.get("result", {}).get("result", {}) or {}).get("objectId")
@@ -3607,11 +3609,11 @@ class MuseEngine:
                        {"files": paths, "objectId": object_id}, timeout=60)
 
     def _attach_images(self, image_data: list[str]) -> dict | None:
-        """逐个附加参考素材（图片/视频/音频/文档），并确认全部进入输入框。
+        """Attach reference files (image/video/audio/document) one by one and confirm they all reach the composer.
 
-        返回 {"dir": 临时目录, "hashes": 素材 sha256 集合}；调用方在生成结束后
-        删除临时目录（Chromium 在发送时才读取文件内容），并用 hashes 防止把
-        刚上传的素材当成生成结果交付。
+        Returns {"dir": temp dir, "hashes": set of file sha256}; the caller removes the temp dir after generation
+        (Chromium reads file content at send time) and uses hashes so that freshly uploaded files
+        are never delivered as results.
         """
         if len(image_data) > MAX_REFERENCE_IMAGES:
             raise MuseGenerationError(f"Maximum {MAX_REFERENCE_IMAGES} reference files allowed")
@@ -3695,7 +3697,7 @@ class MuseEngine:
     def _attach_image(self, image_data: str):
         """Backward-compatible single-reference wrapper."""
         self._attach_images([image_data])
-    # ---------------- 主流程 ----------------
+    # ---------------- Main flow ----------------
     def generate(self, cookies: dict, prompt: str, expect: str = "image",
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | None = None,
@@ -3723,7 +3725,7 @@ class MuseEngine:
                 rem = deadline - time.monotonic()
                 if mode == "noise" or rem <= 15.0 or (stop_event is not None and stop_event.is_set()):
                     raise MuseGenerationError(str(exc)) from None
-                log.warning("【Noise 生成回退浏览器】%s", exc)
+                log.warning("[Noise generation falling back to browser] %s", exc)
                 if not self.browser:
                     self.start()
         if not self.browser and getattr(self.ensure_page, "__func__", None) is MuseEngine.ensure_page:
@@ -3753,7 +3755,7 @@ class MuseEngine:
         if self._send(prompt) not in ("clicked", "enter-sent"):
             raise MuseGenerationError("Prompt submission not confirmed")
         os.makedirs(self.cfg.media_dir, exist_ok=True)
-        # 页面若把刚上传的素材渲染成"结果"，按哈希识别出来并继续等待真正的成品
+        # If the page renders a just-uploaded file as the "result", recognise it by hash and keep waiting for the real output
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
                 raise MuseGenerationError("Task cancelled")
@@ -3775,10 +3777,10 @@ class MuseEngine:
                     try:
                         data, mime, url = self.extract_bytes(full["src"], expect=expect)
                         out_w, out_h = full["w"], full["h"]
-                        log.info("取到原图 %sx%s（聊天里的缩略图 %sx%s）", full["w"], full["h"], att.get("w"), att.get("h"))
+                        log.info("got the original image %sx%s (chat thumbnail %sx%s)", full["w"], full["h"], att.get("w"), att.get("h"))
                     except Exception:  # noqa: BLE001
                         data = mime = url = None
-                        log.warning("原图读取失败，改用缩略图")
+                        log.warning("failed to read the original image, using the thumbnail")
                     self._close_viewer()
                 try:
                     if not data:
@@ -3787,7 +3789,7 @@ class MuseEngine:
                     self._debug_dump("extract-fail")
 
                 if data and hashlib.sha256(data).hexdigest() in upload_hashes:
-                    log.warning("命中的附件是本次上传的参考素材，忽略并继续等待: %s", selected_src[:80])
+                    log.warning("matched attachment is a reference uploaded this run, ignoring and waiting: %s", selected_src[:80])
                     baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
                     time.sleep(0.1)
                     continue
@@ -3813,7 +3815,7 @@ class MuseEngine:
                     digest = hashlib.sha256(f.read()).hexdigest()
                 if digest in upload_hashes:
                     os.remove(path)
-                    log.warning("下载到的文件是本次上传的参考素材，忽略并继续等待")
+                    log.warning("downloaded file is a reference uploaded this run, ignoring and waiting")
                     baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
                     time.sleep(0.1)
                     continue
@@ -3829,8 +3831,8 @@ class MuseEngine:
                         "via": "download", "attachment": att.get("tid"),
                         "w": att.get("w"), "h": att.get("h")}
             finally:
-                # 视频结果是从查看器里取的：无论成功失败都关掉查看器，
-                # 免得残留对话框里的旧视频被下一个任务当成结果。
+                # Video results come from the viewer: close it on success or failure,
+                # so an old video left in the dialog is not taken as the next task's result.
                 if att.get("viewer"):
                     self._close_viewer()
         raise MuseGenerationError("Muse returned only the uploaded reference media, no new output")

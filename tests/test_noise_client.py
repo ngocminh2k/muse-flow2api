@@ -274,16 +274,16 @@ class EngineNoiseRoutingAndQuotaTests(unittest.TestCase):
 
     def test_7_day_rolling_video_quota_regex(self):
         for txt in (
-            "这条仍未生成成功：近 7 天的视频额度已达上限，暂无可播放文件，整条 5 秒镜头缺失。",
+            "\u8fd9\u6761\u4ecd\u672a\u751f\u6210\u6210\u529f\uff1a\u8fd1 7 \u5929\u7684\u89c6\u9891\u989d\u5ea6\u5df2\u8fbe\u4e0a\u9650\uff0c\u6682\u65e0\u53ef\u64ad\u653e\u6587\u4ef6\uff0c\u6574\u6761 5 \u79d2\u955c\u5934\u7f3a\u5931\u3002",
             "Your video limit for the last 7 days has been reached.",
             "7-day video quota exhausted.",
-            "本周视频额度已用完，请等待恢复。",
+            "\u672c\u5468\u89c6\u9891\u989d\u5ea6\u5df2\u7528\u5b8c\uff0c\u8bf7\u7b49\u5f85\u6062\u590d\u3002",
         ):
             self.assertTrue(MuseEngine._media_quota_exhausted(txt), f"missed: {txt}")
             self.assertFalse(MuseEngine._media_status_pending(txt), f"pending false positive: {txt}")
-        self.assertFalse(MuseEngine._media_quota_exhausted("近 7 天内已成功生成 3 条视频。"))
+        self.assertFalse(MuseEngine._media_quota_exhausted("\u8fd1 7 \u5929\u5185\u5df2\u6210\u529f\u751f\u6210 3 \u6761\u89c6\u9891\u3002"))
         self.assertTrue(MuseEngine._media_status_pending(
-            "已按你刚上传的这张图作为第一帧，开始生成了：16:9 横屏、5 秒。生成完成后我会直接把成品视频发到这里。"
+            "\u5df2\u6309\u4f60\u521a\u4e0a\u4f20\u7684\u8fd9\u5f20\u56fe\u4f5c\u4e3a\u7b2c\u4e00\u5e27\uff0c\u5f00\u59cb\u751f\u6210\u4e86\uff1a16:9 \u6a2a\u5c4f\u30015 \u79d2\u3002\u751f\u6210\u5b8c\u6210\u540e\u6211\u4f1a\u76f4\u63a5\u628a\u6210\u54c1\u89c6\u9891\u53d1\u5230\u8fd9\u91cc\u3002"
         ))
 
 

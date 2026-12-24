@@ -37,13 +37,13 @@ with tempfile.TemporaryDirectory() as home:
             if stop is not None and stop.wait(seconds):
                 with lock:
                     stopped.append(name)
-                raise app.MuseGenerationError("客户端已断开连接，终止生成任务")
+                raise app.MuseGenerationError("\u5ba2\u6237\u7aef\u5df2\u65ad\u5f00\u8fde\u63a5\uff0c\u7ec8\u6b62\u751f\u6210\u4efb\u52a1")
             if stop is None:
                 time.sleep(seconds)
             if outcome == "busy":
-                raise app.MuseServiceBusyError("Muse 媒体服务暂时不可用（上游过载/503）")
+                raise app.MuseServiceBusyError("Muse \u5a92\u4f53\u670d\u52a1\u6682\u65f6\u4e0d\u53ef\u7528\uff08\u4e0a\u6e38\u8fc7\u8f7d/503\uff09")
             if outcome == "refuse":
-                raise app.MuseModelRefusalError("模型未生成媒体，仅返回文本: 地区不可用")
+                raise app.MuseModelRefusalError("\u6a21\u578b\u672a\u751f\u6210\u5a92\u4f53\uff0c\u4ec5\u8fd4\u56de\u6587\u672c: \u5730\u533a\u4e0d\u53ef\u7528")
             return {"filename": f"{name}.mp4", "size": 1, "kind": "video"}
         return generate
 
@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory() as home:
     assert len(stopped) == 1, stopped
     loser = stopped[0]
     loser_note = next(a for a in app.store.list_accounts() if a["label"] == loser).get("note", "")
-    assert "任务异常" not in loser_note, loser_note
+    assert "\u4efb\u52a1\u5f02\u5e38" not in loser_note, loser_note
     print("PASS: overloaded video runs on two accounts, first video wins, the other is cancelled cleanly")
 
     result = run(slow_fast, overloaded=False)
@@ -116,11 +116,11 @@ with tempfile.TemporaryDirectory() as home:
     with app._OVERLOAD_LOCK:
         app._last_overload = 0.0
     now = time.time()
-    assert not app._seed_overload_from_tasks([{"error": "别的错误", "updated_at": now}], now)
+    assert not app._seed_overload_from_tasks([{"error": "\u522b\u7684\u9519\u8bef", "updated_at": now}], now)
     assert not app._seed_overload_from_tasks(
-        [{"error": "Muse 媒体服务暂时不可用（上游过载/503）", "updated_at": now - app.VIDEO_HEDGE_WINDOW - 60}], now)
+        [{"error": "Muse \u5a92\u4f53\u670d\u52a1\u6682\u65f6\u4e0d\u53ef\u7528\uff08\u4e0a\u6e38\u8fc7\u8f7d/503\uff09", "updated_at": now - app.VIDEO_HEDGE_WINDOW - 60}], now)
     assert not app._overload_recent()
     assert app._seed_overload_from_tasks(
-        [{"last_error": "Muse 媒体服务暂时不可用（上游过载/503）", "updated_at": str(now - 60)}], now)
+        [{"last_error": "Muse \u5a92\u4f53\u670d\u52a1\u6682\u65f6\u4e0d\u53ef\u7528\uff08\u4e0a\u6e38\u8fc7\u8f7d/503\uff09", "updated_at": str(now - 60)}], now)
     assert app._overload_recent()
     print("PASS: a restart keeps parallel mode when recent tasks hit the outage")

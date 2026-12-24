@@ -65,8 +65,8 @@ def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=
                      "videoWrapper": wrapper}]
         return []
     waiter.attachments = attachments
-    # 2026-12-13 起聊天里视频只画封面：查看器给出真源才算命中；助手只回文字并给出
-    # 通道选项时由 _click_builtin_option 兜底（这里用桩记录调用次数）。
+    # Since 2026-12-13 chat videos only draw a cover: a hit needs the real source from the viewer; when the assistant only
+    # replies with text and channel options, _click_builtin_option is the fallback (the stub records the call count here).
     option_calls = []
     waiter._open_video_viewer = lambda poster: viewer
     def click_option():
@@ -84,13 +84,13 @@ def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=
 
 
 def cases(source):
-    cn = "视频已生成，规格正好：720x1280 竖屏、时长 6 秒。 Video not found"
-    first_frame = "已按你本轮上传的那张图作为第一帧生成，未做任何后期处理。 已核对：720x1280，9:16 竖屏，时长 10.00 秒。"
+    cn = "\u89c6\u9891\u5df2\u751f\u6210\uff0c\u89c4\u683c\u6b63\u597d\uff1a720x1280 \u7ad6\u5c4f\u3001\u65f6\u957f 6 \u79d2\u3002 Video not found"
+    first_frame = "\u5df2\u6309\u4f60\u672c\u8f6e\u4e0a\u4f20\u7684\u90a3\u5f20\u56fe\u4f5c\u4e3a\u7b2c\u4e00\u5e27\u751f\u6210\uff0c\u672a\u505a\u4efb\u4f55\u540e\u671f\u5904\u7406\u3002 \u5df2\u6838\u5bf9\uff1a720x1280\uff0c9:16 \u7ad6\u5c4f\uff0c\u65f6\u957f 10.00 \u79d2\u3002"
     en = "The video has been generated successfully. Video not found"
     result = {}
     for label, text in (("cn_claim", cn), ("cn_claim_first_frame", first_frame),
-                        ("cn_ready", "视频生成好了，时长6秒。"),
-                        ("cn_short", "已生成，等待附件加载。"),
+                        ("cn_ready", "\u89c6\u9891\u751f\u6210\u597d\u4e86\uff0c\u65f6\u957f6\u79d2\u3002"),
+                        ("cn_short", "\u5df2\u751f\u6210\uff0c\u7b49\u5f85\u9644\u4ef6\u52a0\u8f7d\u3002"),
                         ("en_claim", en), ("en_ready", "Your video is ready."),
                         ("verified_report", "verified generated artifact")):
         for delay in (15, 30, 60):
@@ -98,39 +98,39 @@ def cases(source):
     result["claim_no_attachment"] = scenario(source, cn, ready_at=None, timeout=45)
     result["first_frame_no_attachment"] = scenario(source, first_frame, ready_at=None, timeout=45)
     result["claim_only_cover"] = scenario(source, cn, ready_at=None, timeout=45, cover=True)
-    # 新版封面附件（data-hatch-video-wrapper）：查看器取到真源才交付，取不到继续等到超时
+    # New cover attachment (data-hatch-video-wrapper): delivered only when the viewer yields the real source, else wait until timeout
     result["cover_viewer_resolved"] = scenario(source, cn, ready_at=None, timeout=45, cover=True,
                                                wrapper=True,
                                                viewer={"src": "blob:viewer", "w": 1280, "h": 720})
     result["cover_viewer_unavailable"] = scenario(source, cn, ready_at=None, timeout=45, cover=True,
                                                   wrapper=True, viewer=None)
-    # 助手只回文字并给出「改用内置通道」选项：应自动点一次，而不是干等
-    option_text = ("你选一种处理方式即可：等 Muse 通道可用再生成这条小猫视频 "
-                   "仅这条小猫视频允许改用内置通道生成")
+    # Assistant replied with text and a "use the built-in channel" option only: click it once instead of waiting
+    option_text = ("\u4f60\u9009\u4e00\u79cd\u5904\u7406\u65b9\u5f0f\u5373\u53ef\uff1a\u7b49 Muse \u901a\u9053\u53ef\u7528\u518d\u751f\u6210\u8fd9\u6761\u5c0f\u732b\u89c6\u9891 "
+                   "\u4ec5\u8fd9\u6761\u5c0f\u732b\u89c6\u9891\u5141\u8bb8\u6539\u7528\u5185\u7f6e\u901a\u9053\u751f\u6210")
     result["builtin_option_clicked"] = scenario(source, option_text, ready_at=None, timeout=45,
-                                                option_click="仅这条小猫视频允许改用内置通道生成")
+                                                option_click="\u4ec5\u8fd9\u6761\u5c0f\u732b\u89c6\u9891\u5141\u8bb8\u6539\u7528\u5185\u7f6e\u901a\u9053\u751f\u6210")
     result["builtin_option_absent"] = scenario(source, option_text, ready_at=None, timeout=45)
     result["stop_lifecycle"] = scenario(source, cn, ready_at=30, stop_until=20)
-    quota_reply = "这条现在还是生成不了：内置视频通道的滚动 24 小时额度仍在耗尽周期内，额度恢复后自动生成并交付这一版。"
+    quota_reply = "\u8fd9\u6761\u73b0\u5728\u8fd8\u662f\u751f\u6210\u4e0d\u4e86\uff1a\u5185\u7f6e\u89c6\u9891\u901a\u9053\u7684\u6eda\u52a8 24 \u5c0f\u65f6\u989d\u5ea6\u4ecd\u5728\u8017\u5c3d\u5468\u671f\u5185\uff0c\u989d\u5ea6\u6062\u590d\u540e\u81ea\u52a8\u751f\u6210\u5e76\u4ea4\u4ed8\u8fd9\u4e00\u7248\u3002"
     result["quota_exhausted_fast_fail"] = scenario(source, quota_reply, ready_at=None, timeout=45,
-                                                   option_click="额度恢复后自动生成并交付这一版")
+                                                   option_click="\u989d\u5ea6\u6062\u590d\u540e\u81ea\u52a8\u751f\u6210\u5e76\u4ea4\u4ed8\u8fd9\u4e00\u7248")
     result["quota_recovered_not_false_positive"] = scenario(
-        source, "滚动 24 小时视频额度已恢复，视频已生成，等待附件加载。", ready_at=20)
-    refusal = "视频没生成成功：你这个账号所在的国家/地区目前不支持视频生成。"
+        source, "\u6eda\u52a8 24 \u5c0f\u65f6\u89c6\u9891\u989d\u5ea6\u5df2\u6062\u590d\uff0c\u89c6\u9891\u5df2\u751f\u6210\uff0c\u7b49\u5f85\u9644\u4ef6\u52a0\u8f7d\u3002", ready_at=20)
+    refusal = "\u89c6\u9891\u6ca1\u751f\u6210\u6210\u529f\uff1a\u4f60\u8fd9\u4e2a\u8d26\u53f7\u6240\u5728\u7684\u56fd\u5bb6/\u5730\u533a\u76ee\u524d\u4e0d\u652f\u6301\u89c6\u9891\u751f\u6210\u3002"
     result["explicit_refusal"] = scenario(source, refusal)
     result["claim_then_refusal"] = scenario(source, cn, later_text=(12, refusal))
     for label, text in (
-        ("negated_cn", "视频没有生成成功，请重新尝试。"),
-        ("first_frame_prompt_only", "已按你上传的那张图作为第一帧生成提示词。"),
-        ("first_frame_question", "是否已按你上传的那张图作为第一帧生成？"),
-        ("first_frame_delivery_failed", "已按你上传的那张图作为第一帧生成，但未能提供视频。"),
+        ("negated_cn", "\u89c6\u9891\u6ca1\u6709\u751f\u6210\u6210\u529f\uff0c\u8bf7\u91cd\u65b0\u5c1d\u8bd5\u3002"),
+        ("first_frame_prompt_only", "\u5df2\u6309\u4f60\u4e0a\u4f20\u7684\u90a3\u5f20\u56fe\u4f5c\u4e3a\u7b2c\u4e00\u5e27\u751f\u6210\u63d0\u793a\u8bcd\u3002"),
+        ("first_frame_question", "\u662f\u5426\u5df2\u6309\u4f60\u4e0a\u4f20\u7684\u90a3\u5f20\u56fe\u4f5c\u4e3a\u7b2c\u4e00\u5e27\u751f\u6210\uff1f"),
+        ("first_frame_delivery_failed", "\u5df2\u6309\u4f60\u4e0a\u4f20\u7684\u90a3\u5f20\u56fe\u4f5c\u4e3a\u7b2c\u4e00\u5e27\u751f\u6210\uff0c\u4f46\u672a\u80fd\u63d0\u4f9b\u89c6\u9891\u3002"),
         ("negated_en", "The video has not been generated successfully. Please try again."),
         ("negated_contraction", "Your video hasn't been generated. Please try again."),
         ("negated_could_not", "The video could not be generated."),
         ("negated_couldnt", "The video couldn't be generated."),
         ("negated_none", "No video has been generated."),
         ("claim_then_upload_failed", "The video was generated, but the upload failed."),
-        ("failed_after_claim", "视频已生成，但随后处理失败，无法提供视频。"),
+        ("failed_after_claim", "\u89c6\u9891\u5df2\u751f\u6210\uff0c\u4f46\u968f\u540e\u5904\u7406\u5931\u8d25\uff0c\u65e0\u6cd5\u63d0\u4f9b\u89c6\u9891\u3002"),
     ):
         result[label] = scenario(source, text)
     return result
@@ -152,10 +152,10 @@ def main():
         elif name == "cover_viewer_resolved":
             assert item["outcome"] == "video" and item["vSrc"] == "blob:viewer", (name, item)
         elif name == "builtin_option_clicked":
-            # 桩里助手永远不回应，所以会点到上限 3 次；真实页面点一次助手就会接着生成
+            # The stub assistant never answers, so it clicks up to the limit of 3; on the real page one click makes the assistant continue
             assert item["option_calls"] == 3, (name, item)
         elif name == "builtin_option_absent":
-            # 没有可点的选项时只做有限次探测（每 3 秒一次），不能每轮都查
+            # Without a clickable option only a limited number of probes (every 3 seconds), not one per poll
             assert 1 <= item["option_calls"] <= 4, (name, item)
         elif name == "stop_lifecycle":
             assert item["outcome"] == "video" and item["elapsed"] >= 30, (name, item)

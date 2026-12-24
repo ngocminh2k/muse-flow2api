@@ -88,12 +88,12 @@ def main():
         for i in range(12):
             time.sleep(0.5)
             old = c.js("""(function(){return Boolean(document.querySelector('button[aria-label*="Remove attachment" i]'));})()""")
-            zh = c.js("""(function(){return Boolean(document.querySelector('button[aria-label*="移除附件"]'));})()""")
+            zh = c.js("""(function(){return Boolean(document.querySelector('button[aria-label*="\u79fb\u9664\u9644\u4ef6"]'));})()""")
             img = c.js("""(function(){var ov=document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
                 var comp=ov?ov.closest('form')||ov.parentElement.parentElement.parentElement:null;
                 return comp?comp.querySelectorAll('img').length:-1;})()""")
             if old or zh or img:
-                print(f"  [t={i*0.5+0.5}s] OLD(Remove attachment EN)={old}  NEW(移除附件 ZH)={zh}  composerImgs={img}")
+                print(f"  [t={i*0.5+0.5}s] OLD(Remove attachment EN)={old}  NEW(remove attachment ZH)={zh}  composerImgs={img}")
                 if old or zh:
                     break
         # Dọn dẹp tệp đính kèm thử nghiệm

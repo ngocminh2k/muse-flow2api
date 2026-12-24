@@ -14,6 +14,8 @@ services:
     environment:
       # Khóa xác thực trang quản trị & API (đọc từ .env hoặc môi trường host, để trống sẽ tự sinh)
       - MUSE2API_KEY=${MUSE2API_KEY:-}
+      # Token shared with tools/flow_bridge.py on the host (model flow-image)
+      - FLOW_BRIDGE_TOKEN=${FLOW_BRIDGE_TOKEN:-}
       # URL gốc công khai của dịch vụ, ví dụ https://your-domain.com (để trống trang quản trị tự nhận diện)
       - MUSE2API_PUBLIC_BASE=${MUSE2API_PUBLIC_BASE:-}
       # Giới hạn thời gian xử lý (giây)

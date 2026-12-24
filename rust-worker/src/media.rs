@@ -1,5 +1,6 @@
 //! Media candidate extraction and assistant text classification (quota, busy, pending, refusal).
 
+// Escaped Chinese in this file matches muse.ai replies (quota, pending, busy, refusal).
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -26,14 +27,14 @@ fn ws_path_re() -> &'static Regex {
 
 pub fn builtin_prompt_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)内置通道|built[-\s]?in\s+(?:video|channel)").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)\u{5185}\u{7f6e}\u{901a}\u{9053}|built[-\s]?in\s+(?:video|channel)").unwrap())
 }
 
 pub fn quota_exhausted_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:(?:滚动\s*24\s*小时|近\s*7\s*天|7\s*天内?|本周|每周)[^。！？!?\n]{0,40}(?:已耗尽|耗尽|已用完|用完|用尽|已?达到?上限|上限|已满|不足|限额|耗尽周期|同一额度周期|没法|无法|不能|没能|恢复后)|(?:视频|内置视频|图片|媒体|生成)?(?:通道|额度|配额|限额|积分)[^。！？!?\n]{0,24}(?:已耗尽|已用完|用尽|已?达到?上限|已满|不足|仍在耗尽周期)|额度恢复后(?:再|自动)?(?:生成|交付|重试|处理)|(?:今日|今天|24\s*小时|每日|每天|近\s*7\s*天|7\s*天|本周|每周)[^。！？!?\n]{0,18}(?:额度|配额|次数|限额)[^。！？!?\n]{0,14}(?:耗尽|用完|已?达到?上限|上限|已满|不足)|返回了?限额|仍在耗尽周期|仍在同一额度周期|没有重复探额度|不再重复探额度|(?:rolling\s*24[\s-]*h(?:our)?|daily|24[\s-]*h(?:our)?|7[\s-]*days?|last\s*7\s*days?|weekly)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|(?:video\s*)?(?:quota|limit|allowance)\s*(?:for\s*the\s*)?(?:last\s*7\s*days?|past\s*7\s*days?|past\s*24\s*hours?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|quota\s*(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|out\s*of\s*(?:credits?|quota)|\blimit\s*(?:has\s*been\s*)?reached\b)"
+            r"(?i)(?:(?:\u{6eda}\u{52a8}\s*24\s*\u{5c0f}\u{65f6}|\u{8fd1}\s*7\s*\u{5929}|7\s*\u{5929}\u{5185}?|\u{672c}\u{5468}|\u{6bcf}\u{5468})[^\u{3002}\u{ff01}\u{ff1f}!?\n]{0,40}(?:\u{5df2}\u{8017}\u{5c3d}|\u{8017}\u{5c3d}|\u{5df2}\u{7528}\u{5b8c}|\u{7528}\u{5b8c}|\u{7528}\u{5c3d}|\u{5df2}?\u{8fbe}\u{5230}?\u{4e0a}\u{9650}|\u{4e0a}\u{9650}|\u{5df2}\u{6ee1}|\u{4e0d}\u{8db3}|\u{9650}\u{989d}|\u{8017}\u{5c3d}\u{5468}\u{671f}|\u{540c}\u{4e00}\u{989d}\u{5ea6}\u{5468}\u{671f}|\u{6ca1}\u{6cd5}|\u{65e0}\u{6cd5}|\u{4e0d}\u{80fd}|\u{6ca1}\u{80fd}|\u{6062}\u{590d}\u{540e})|(?:\u{89c6}\u{9891}|\u{5185}\u{7f6e}\u{89c6}\u{9891}|\u{56fe}\u{7247}|\u{5a92}\u{4f53}|\u{751f}\u{6210})?(?:\u{901a}\u{9053}|\u{989d}\u{5ea6}|\u{914d}\u{989d}|\u{9650}\u{989d}|\u{79ef}\u{5206})[^\u{3002}\u{ff01}\u{ff1f}!?\n]{0,24}(?:\u{5df2}\u{8017}\u{5c3d}|\u{5df2}\u{7528}\u{5b8c}|\u{7528}\u{5c3d}|\u{5df2}?\u{8fbe}\u{5230}?\u{4e0a}\u{9650}|\u{5df2}\u{6ee1}|\u{4e0d}\u{8db3}|\u{4ecd}\u{5728}\u{8017}\u{5c3d}\u{5468}\u{671f})|\u{989d}\u{5ea6}\u{6062}\u{590d}\u{540e}(?:\u{518d}|\u{81ea}\u{52a8})?(?:\u{751f}\u{6210}|\u{4ea4}\u{4ed8}|\u{91cd}\u{8bd5}|\u{5904}\u{7406})|(?:\u{4eca}\u{65e5}|\u{4eca}\u{5929}|24\s*\u{5c0f}\u{65f6}|\u{6bcf}\u{65e5}|\u{6bcf}\u{5929}|\u{8fd1}\s*7\s*\u{5929}|7\s*\u{5929}|\u{672c}\u{5468}|\u{6bcf}\u{5468})[^\u{3002}\u{ff01}\u{ff1f}!?\n]{0,18}(?:\u{989d}\u{5ea6}|\u{914d}\u{989d}|\u{6b21}\u{6570}|\u{9650}\u{989d})[^\u{3002}\u{ff01}\u{ff1f}!?\n]{0,14}(?:\u{8017}\u{5c3d}|\u{7528}\u{5b8c}|\u{5df2}?\u{8fbe}\u{5230}?\u{4e0a}\u{9650}|\u{4e0a}\u{9650}|\u{5df2}\u{6ee1}|\u{4e0d}\u{8db3})|\u{8fd4}\u{56de}\u{4e86}?\u{9650}\u{989d}|\u{4ecd}\u{5728}\u{8017}\u{5c3d}\u{5468}\u{671f}|\u{4ecd}\u{5728}\u{540c}\u{4e00}\u{989d}\u{5ea6}\u{5468}\u{671f}|\u{6ca1}\u{6709}\u{91cd}\u{590d}\u{63a2}\u{989d}\u{5ea6}|\u{4e0d}\u{518d}\u{91cd}\u{590d}\u{63a2}\u{989d}\u{5ea6}|(?:rolling\s*24[\s-]*h(?:our)?|daily|24[\s-]*h(?:our)?|7[\s-]*days?|last\s*7\s*days?|weekly)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|(?:video\s*)?(?:quota|limit|allowance)\s*(?:for\s*the\s*)?(?:last\s*7\s*days?|past\s*7\s*days?|past\s*24\s*hours?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|quota\s*(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|out\s*of\s*(?:credits?|quota)|\blimit\s*(?:has\s*been\s*)?reached\b)"
         ).unwrap()
     })
 }
@@ -42,7 +43,7 @@ fn pending_neg_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|生成(?:了)?(?:提示词|文案|脚本|大纲|清单|列表)|[？?]\s*$|\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}(?:generated|created|completed|ready)|\b(?:no|without)\s+(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|ready)|\b(?:failed|cannot|can['’]t|could not|couldn['’]t|unable to)\b[^.\n]{0,60}\b(?:generat(?:e|ed|ing)|creat(?:e|ed|ing)|render|provide|video|image)\b|\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b"
+            r"(?i)(?:\u{672a}|\u{6ca1}(?:\u{6709})?|\u{65e0}\u{6cd5}|\u{4e0d}\u{80fd}|\u{672a}\u{80fd})[^\u{3002}\u{ff01}\u{ff1f}!?\n]{0,16}(?:\u{751f}\u{6210}|\u{5236}\u{4f5c}|\u{63d0}\u{4f9b}|\u{5b8c}\u{6210})|(?:\u{751f}\u{6210}|\u{5236}\u{4f5c}|\u{6e32}\u{67d3}|\u{5904}\u{7406})[^\u{3002}\u{ff01}\u{ff1f}!?\n]{0,12}(?:\u{5931}\u{8d25}|\u{672a}\u{6210}\u{529f})|\u{751f}\u{6210}(?:\u{4e86})?(?:\u{63d0}\u{793a}\u{8bcd}|\u{6587}\u{6848}|\u{811a}\u{672c}|\u{5927}\u{7eb2}|\u{6e05}\u{5355}|\u{5217}\u{8868})|[\u{ff1f}?]\s*$|\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}(?:generated|created|completed|ready)|\b(?:no|without)\s+(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|ready)|\b(?:failed|cannot|can['’]t|could not|couldn['’]t|unable to)\b[^.\n]{0,60}\b(?:generat(?:e|ed|ing)|creat(?:e|ed|ing)|render|provide|video|image)\b|\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b"
         ).unwrap()
     })
 }
@@ -51,7 +52,7 @@ fn pending_pos_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|generated\s+.*image|verified\s+generated|artifact|(?:开始|正在|已在|正在为你|已提交|已经开始|直接)(?:为你)?(?:生成|制作|渲染|处理)|(?:已(?:按|以|用|收到)|正在(?:按|以|用|为)|我(?:来|直接)?(?:按|以|用)|按这张)[^。！？!?\n]{0,48}(?:生成|制作|渲染)|(?:生成|渲染|制作)完成后(?:我会|将|直接)?(?:发|发送|传|提供|交付)|(?:start(?:ed|ing)?|working\s+on|generating|rendering)\s+(?:your\s+|the\s+)?(?:video|clip|image|animation)|(?:i['’]?ll|will)\s+(?:send|post|share|deliver)\s+(?:the\s+)?(?:finished\s+|final\s+)?(?:video|clip|image)|^(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)(?:[，。！\s]|$)|(?:视频|影片|短片|图片|图像)[^。！？!?\n]{0,40}(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成)|已(?:经)?完成|做好了)|(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)[^。！？!?\n]{0,32}(?:视频|影片|短片|图片|图像)|\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|rendered|completed|ready)\b|\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}\b(?:video|clip|image|picture|animation)\b"
+            r"(?i)\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|generated\s+.*image|verified\s+generated|artifact|(?:\u{5f00}\u{59cb}|\u{6b63}\u{5728}|\u{5df2}\u{5728}|\u{6b63}\u{5728}\u{4e3a}\u{4f60}|\u{5df2}\u{63d0}\u{4ea4}|\u{5df2}\u{7ecf}\u{5f00}\u{59cb}|\u{76f4}\u{63a5})(?:\u{4e3a}\u{4f60})?(?:\u{751f}\u{6210}|\u{5236}\u{4f5c}|\u{6e32}\u{67d3}|\u{5904}\u{7406})|(?:\u{5df2}(?:\u{6309}|\u{4ee5}|\u{7528}|\u{6536}\u{5230})|\u{6b63}\u{5728}(?:\u{6309}|\u{4ee5}|\u{7528}|\u{4e3a})|\u{6211}(?:\u{6765}|\u{76f4}\u{63a5})?(?:\u{6309}|\u{4ee5}|\u{7528})|\u{6309}\u{8fd9}\u{5f20})[^\u{3002}\u{ff01}\u{ff1f}!?\n]{0,48}(?:\u{751f}\u{6210}|\u{5236}\u{4f5c}|\u{6e32}\u{67d3})|(?:\u{751f}\u{6210}|\u{6e32}\u{67d3}|\u{5236}\u{4f5c})\u{5b8c}\u{6210}\u{540e}(?:\u{6211}\u{4f1a}|\u{5c06}|\u{76f4}\u{63a5})?(?:\u{53d1}|\u{53d1}\u{9001}|\u{4f20}|\u{63d0}\u{4f9b}|\u{4ea4}\u{4ed8})|(?:start(?:ed|ing)?|working\s+on|generating|rendering)\s+(?:your\s+|the\s+)?(?:video|clip|image|animation)|(?:i['’]?ll|will)\s+(?:send|post|share|deliver)\s+(?:the\s+)?(?:finished\s+|final\s+)?(?:video|clip|image)|^(?:\u{5df2}(?:\u{7ecf})?(?:\u{6210}\u{529f})?\u{751f}\u{6210}|\u{751f}\u{6210}\u{597d}\u{4e86}|\u{751f}\u{6210}\u{5b8c}\u{6bd5}|\u{5df2}\u{5b8c}\u{6210}|\u{505a}\u{597d}\u{4e86})(?:[\u{ff0c}\u{3002}\u{ff01}\s]|$)|(?:\u{89c6}\u{9891}|\u{5f71}\u{7247}|\u{77ed}\u{7247}|\u{56fe}\u{7247}|\u{56fe}\u{50cf})[^\u{3002}\u{ff01}\u{ff1f}!?\n]{0,40}(?:\u{5df2}(?:\u{7ecf})?(?:\u{6210}\u{529f})?\u{751f}\u{6210}|\u{751f}\u{6210}(?:\u{6210}\u{529f}|\u{597d}\u{4e86}|\u{5b8c}\u{6bd5}|\u{5b8c}\u{6210})|\u{5df2}(?:\u{7ecf})?\u{5b8c}\u{6210}|\u{505a}\u{597d}\u{4e86})|(?:\u{5df2}(?:\u{7ecf})?(?:\u{6210}\u{529f})?\u{751f}\u{6210}|\u{751f}\u{6210}\u{597d}\u{4e86}|\u{751f}\u{6210}\u{5b8c}\u{6bd5}|\u{5df2}\u{5b8c}\u{6210}|\u{505a}\u{597d}\u{4e86})[^\u{3002}\u{ff01}\u{ff1f}!?\n]{0,32}(?:\u{89c6}\u{9891}|\u{5f71}\u{7247}|\u{77ed}\u{7247}|\u{56fe}\u{7247}|\u{56fe}\u{50cf})|\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}\b(?:generated|created|rendered|completed|ready)\b|\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}\b(?:video|clip|image|picture|animation)\b"
         ).unwrap()
     })
 }
@@ -60,7 +61,7 @@ fn service_busy_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:\b50[234]\b|过载|超载|繁忙|拥挤|(?:服务|接口|后端|那边)[^。！？!?\n]{0,12}(?:暂时)?(?:不可用|无法使用|出错|返回(?:了)?(?:错误|不可用))|暂时不可用|暂不可用|\boverload(?:ed)?\b|\btemporarily unavailable\b|\bservice unavailable\b|\b(?:service|server|backend)\b[^.\n]{0,40}\b(?:unavailable|down|busy|error)\b)"
+            r"(?i)(?:\b50[234]\b|\u{8fc7}\u{8f7d}|\u{8d85}\u{8f7d}|\u{7e41}\u{5fd9}|\u{62e5}\u{6324}|(?:\u{670d}\u{52a1}|\u{63a5}\u{53e3}|\u{540e}\u{7aef}|\u{90a3}\u{8fb9})[^\u{3002}\u{ff01}\u{ff1f}!?\n]{0,12}(?:\u{6682}\u{65f6})?(?:\u{4e0d}\u{53ef}\u{7528}|\u{65e0}\u{6cd5}\u{4f7f}\u{7528}|\u{51fa}\u{9519}|\u{8fd4}\u{56de}(?:\u{4e86})?(?:\u{9519}\u{8bef}|\u{4e0d}\u{53ef}\u{7528}))|\u{6682}\u{65f6}\u{4e0d}\u{53ef}\u{7528}|\u{6682}\u{4e0d}\u{53ef}\u{7528}|\boverload(?:ed)?\b|\btemporarily unavailable\b|\bservice unavailable\b|\b(?:service|server|backend)\b[^.\n]{0,40}\b(?:unavailable|down|busy|error)\b)"
         ).unwrap()
     })
 }
@@ -68,7 +69,7 @@ fn service_busy_re() -> &'static Regex {
 fn service_busy_excl_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)国家|地区|country|region|违规|政策|policy|安全|safety|不允许|not allowed|额度|积分|credits?\b|quota|上限|limit reached").unwrap()
+        Regex::new(r"(?i)\u{56fd}\u{5bb6}|\u{5730}\u{533a}|country|region|\u{8fdd}\u{89c4}|\u{653f}\u{7b56}|policy|\u{5b89}\u{5168}|safety|\u{4e0d}\u{5141}\u{8bb8}|not allowed|\u{989d}\u{5ea6}|\u{79ef}\u{5206}|credits?\b|quota|\u{4e0a}\u{9650}|limit reached").unwrap()
     })
 }
 
@@ -76,7 +77,7 @@ fn refusal_video_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^(?:(?:没生成成|视频没生成成功|视频未生成成功|视频生成失败)[^\n]{0,240}(?:国家|地区|country|region)[^\n]{0,160}(?:不支持|不可用|无法|not available|unavailable|not supported)|(?:could not|couldn't|cannot|can't|unable to)[^\n]{0,120}video[^\n]{0,160}(?:country|region|not available|unavailable|not supported))"
+            r"(?i)^(?:(?:\u{6ca1}\u{751f}\u{6210}\u{6210}|\u{89c6}\u{9891}\u{6ca1}\u{751f}\u{6210}\u{6210}\u{529f}|\u{89c6}\u{9891}\u{672a}\u{751f}\u{6210}\u{6210}\u{529f}|\u{89c6}\u{9891}\u{751f}\u{6210}\u{5931}\u{8d25})[^\n]{0,240}(?:\u{56fd}\u{5bb6}|\u{5730}\u{533a}|country|region)[^\n]{0,160}(?:\u{4e0d}\u{652f}\u{6301}|\u{4e0d}\u{53ef}\u{7528}|\u{65e0}\u{6cd5}|not available|unavailable|not supported)|(?:could not|couldn't|cannot|can't|unable to)[^\n]{0,120}video[^\n]{0,160}(?:country|region|not available|unavailable|not supported))"
         ).unwrap()
     })
 }
@@ -84,7 +85,7 @@ fn refusal_video_re() -> &'static Regex {
 fn refusal_image_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:图片没生成成功|图片未生成成功|图片生成失败|无法生成图片|(?:could not|couldn't|cannot|can't|unable to)[^\n]{0,120}image)").unwrap()
+        Regex::new(r"(?i)^(?:\u{56fe}\u{7247}\u{6ca1}\u{751f}\u{6210}\u{6210}\u{529f}|\u{56fe}\u{7247}\u{672a}\u{751f}\u{6210}\u{6210}\u{529f}|\u{56fe}\u{7247}\u{751f}\u{6210}\u{5931}\u{8d25}|\u{65e0}\u{6cd5}\u{751f}\u{6210}\u{56fe}\u{7247}|(?:could not|couldn't|cannot|can't|unable to)[^\n]{0,120}image)").unwrap()
     })
 }
 
@@ -136,33 +137,33 @@ fn has_cjk(s: &str) -> bool {
 
 fn quota_7d_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)近\s*7\s*天|7\s*天|last\s*7\s*days?|7[\s-]*days?|weekly").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)\u{8fd1}\s*7\s*\u{5929}|7\s*\u{5929}|last\s*7\s*days?|7[\s-]*days?|weekly").unwrap())
 }
 
 fn quota_24h_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)滚动\s*24\s*小时|24\s*小时|24h|rolling\s*24|daily").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)\u{6eda}\u{52a8}\s*24\s*\u{5c0f}\u{65f6}|24\s*\u{5c0f}\u{65f6}|24h|rolling\s*24|daily").unwrap())
 }
 
 fn region_word_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)国家|地区|country|region").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)\u{56fd}\u{5bb6}|\u{5730}\u{533a}|country|region").unwrap())
 }
 
 fn unsupported_word_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)不支持|不可用|无法|not available|unavailable|not supported").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)\u{4e0d}\u{652f}\u{6301}|\u{4e0d}\u{53ef}\u{7528}|\u{65e0}\u{6cd5}|not available|unavailable|not supported").unwrap())
 }
 
 fn policy_word_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)违规|政策|policy|safety|安全|不允许|not allowed").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)\u{8fdd}\u{89c4}|\u{653f}\u{7b56}|policy|safety|\u{5b89}\u{5168}|\u{4e0d}\u{5141}\u{8bb8}|not allowed").unwrap())
 }
 
 fn ack_text_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:正在|已收到|收到|已开始|已按|我来按|全新文生视频|直接生成中)[^。]{0,60}(?:生成|制作|渲染|视频|brief|首帧)")
+        Regex::new(r"(?i)(?:\u{6b63}\u{5728}|\u{5df2}\u{6536}\u{5230}|\u{6536}\u{5230}|\u{5df2}\u{5f00}\u{59cb}|\u{5df2}\u{6309}|\u{6211}\u{6765}\u{6309}|\u{5168}\u{65b0}\u{6587}\u{751f}\u{89c6}\u{9891}|\u{76f4}\u{63a5}\u{751f}\u{6210}\u{4e2d})[^\u{3002}]{0,60}(?:\u{751f}\u{6210}|\u{5236}\u{4f5c}|\u{6e32}\u{67d3}|\u{89c6}\u{9891}|brief|\u{9996}\u{5e27})")
             .unwrap()
     })
 }
@@ -176,8 +177,8 @@ pub fn is_streaming_quota_ready(text: &str) -> bool {
         return true;
     }
     clean.chars().count() >= 60
-        || clean.contains('。')
-        || clean.contains('！')
+        || clean.contains('\u{3002}')
+        || clean.contains('\u{ff01}')
         || clean.contains('\n')
         || clean.contains(". ")
 }
@@ -465,26 +466,26 @@ mod tests {
 
     #[test]
     fn test_quota_pending_and_candidates() {
-        assert!(is_quota_exhausted("这条仍未生成成功：近 7 天的视频额度已达上限"));
+        assert!(is_quota_exhausted("\u{8fd9}\u{6761}\u{4ecd}\u{672a}\u{751f}\u{6210}\u{6210}\u{529f}\u{ff1a}\u{8fd1} 7 \u{5929}\u{7684}\u{89c6}\u{9891}\u{989d}\u{5ea6}\u{5df2}\u{8fbe}\u{4e0a}\u{9650}"));
         assert!(is_quota_exhausted("Your video limit for the last 7 days has been reached."));
-        assert!(is_media_status_pending("已按你刚上传的这张图作为第一帧，开始生成了，生成完成后我会直接把成品视频发到这里。"));
-        assert!(is_media_status_pending("全新文生视频收到，我直接按 16:9、严格 5 秒生成夜晚日式拉面店的成品视频，不参考任何历史图片。"));
-        assert!(is_media_status_pending("已按纯文本 brief 生成，不参考任何历史图片。"));
-        assert!(is_media_status_pending("正在按本次上传图片为严格起始帧生成：16:9 横屏、严格 5 秒"));
-        assert!(is_media_status_pending("已收到，正在以本次上传图片为第一帧生成 5 秒 16:9 图生视频。"));
+        assert!(is_media_status_pending("\u{5df2}\u{6309}\u{4f60}\u{521a}\u{4e0a}\u{4f20}\u{7684}\u{8fd9}\u{5f20}\u{56fe}\u{4f5c}\u{4e3a}\u{7b2c}\u{4e00}\u{5e27}\u{ff0c}\u{5f00}\u{59cb}\u{751f}\u{6210}\u{4e86}\u{ff0c}\u{751f}\u{6210}\u{5b8c}\u{6210}\u{540e}\u{6211}\u{4f1a}\u{76f4}\u{63a5}\u{628a}\u{6210}\u{54c1}\u{89c6}\u{9891}\u{53d1}\u{5230}\u{8fd9}\u{91cc}\u{3002}"));
+        assert!(is_media_status_pending("\u{5168}\u{65b0}\u{6587}\u{751f}\u{89c6}\u{9891}\u{6536}\u{5230}\u{ff0c}\u{6211}\u{76f4}\u{63a5}\u{6309} 16:9\u{3001}\u{4e25}\u{683c} 5 \u{79d2}\u{751f}\u{6210}\u{591c}\u{665a}\u{65e5}\u{5f0f}\u{62c9}\u{9762}\u{5e97}\u{7684}\u{6210}\u{54c1}\u{89c6}\u{9891}\u{ff0c}\u{4e0d}\u{53c2}\u{8003}\u{4efb}\u{4f55}\u{5386}\u{53f2}\u{56fe}\u{7247}\u{3002}"));
+        assert!(is_media_status_pending("\u{5df2}\u{6309}\u{7eaf}\u{6587}\u{672c} brief \u{751f}\u{6210}\u{ff0c}\u{4e0d}\u{53c2}\u{8003}\u{4efb}\u{4f55}\u{5386}\u{53f2}\u{56fe}\u{7247}\u{3002}"));
+        assert!(is_media_status_pending("\u{6b63}\u{5728}\u{6309}\u{672c}\u{6b21}\u{4e0a}\u{4f20}\u{56fe}\u{7247}\u{4e3a}\u{4e25}\u{683c}\u{8d77}\u{59cb}\u{5e27}\u{751f}\u{6210}\u{ff1a}16:9 \u{6a2a}\u{5c4f}\u{3001}\u{4e25}\u{683c} 5 \u{79d2}"));
+        assert!(is_media_status_pending("\u{5df2}\u{6536}\u{5230}\u{ff0c}\u{6b63}\u{5728}\u{4ee5}\u{672c}\u{6b21}\u{4e0a}\u{4f20}\u{56fe}\u{7247}\u{4e3a}\u{7b2c}\u{4e00}\u{5e27}\u{751f}\u{6210} 5 \u{79d2} 16:9 \u{56fe}\u{751f}\u{89c6}\u{9891}\u{3002}"));
         assert_eq!(clean_text("hello [[hatch_widget:abc]] world [[hatch_widge", 100), "hello world");
-        assert!(!is_media_status_pending("已按你上传的那张图作为第一帧生成提示词。"));
-        assert!(!is_media_status_pending("是否已按你上传的那张图作为第一帧生成？"));
-        assert!(!is_media_status_pending("近 7 天的视频额度已达上限"));
-        assert_eq!(summarize_model_error("这条仍未生成成功：近 7 天的视频额度已达上限", "quota"), "7-day video limit reached");
-        assert_eq!(summarize_model_error("滚动 24 小时视频额度已耗尽", "quota"), "24h video limit reached");
-        assert_eq!(summarize_model_error("视频服务过载（503）", "busy"), "Muse media service overloaded (503)");
-        assert_eq!(summarize_model_error("视频没生成成功：你所在的国家/地区不支持视频生成", "refusal"), "Region or IP not supported by Muse");
-        assert_eq!(summarize_model_error("正在按纯文本 brief 生成 5 秒视频", "text_only"), "Muse acknowledged without returning media");
-        assert_eq!(summarize_model_error("一段未知的中文回复内容", "text_only"), "Muse returned text only without media");
-        assert!(!is_streaming_quota_ready("未生成 MP4，视频额度已达上限"));
-        assert!(is_streaming_quota_ready("未生成 MP4，视频额度已达上限（last 7 days limit）"));
-        assert!(is_streaming_quota_ready("当前视频额度已用完，请稍后再试。"));
+        assert!(!is_media_status_pending("\u{5df2}\u{6309}\u{4f60}\u{4e0a}\u{4f20}\u{7684}\u{90a3}\u{5f20}\u{56fe}\u{4f5c}\u{4e3a}\u{7b2c}\u{4e00}\u{5e27}\u{751f}\u{6210}\u{63d0}\u{793a}\u{8bcd}\u{3002}"));
+        assert!(!is_media_status_pending("\u{662f}\u{5426}\u{5df2}\u{6309}\u{4f60}\u{4e0a}\u{4f20}\u{7684}\u{90a3}\u{5f20}\u{56fe}\u{4f5c}\u{4e3a}\u{7b2c}\u{4e00}\u{5e27}\u{751f}\u{6210}\u{ff1f}"));
+        assert!(!is_media_status_pending("\u{8fd1} 7 \u{5929}\u{7684}\u{89c6}\u{9891}\u{989d}\u{5ea6}\u{5df2}\u{8fbe}\u{4e0a}\u{9650}"));
+        assert_eq!(summarize_model_error("\u{8fd9}\u{6761}\u{4ecd}\u{672a}\u{751f}\u{6210}\u{6210}\u{529f}\u{ff1a}\u{8fd1} 7 \u{5929}\u{7684}\u{89c6}\u{9891}\u{989d}\u{5ea6}\u{5df2}\u{8fbe}\u{4e0a}\u{9650}", "quota"), "7-day video limit reached");
+        assert_eq!(summarize_model_error("\u{6eda}\u{52a8} 24 \u{5c0f}\u{65f6}\u{89c6}\u{9891}\u{989d}\u{5ea6}\u{5df2}\u{8017}\u{5c3d}", "quota"), "24h video limit reached");
+        assert_eq!(summarize_model_error("\u{89c6}\u{9891}\u{670d}\u{52a1}\u{8fc7}\u{8f7d}\u{ff08}503\u{ff09}", "busy"), "Muse media service overloaded (503)");
+        assert_eq!(summarize_model_error("\u{89c6}\u{9891}\u{6ca1}\u{751f}\u{6210}\u{6210}\u{529f}\u{ff1a}\u{4f60}\u{6240}\u{5728}\u{7684}\u{56fd}\u{5bb6}/\u{5730}\u{533a}\u{4e0d}\u{652f}\u{6301}\u{89c6}\u{9891}\u{751f}\u{6210}", "refusal"), "Region or IP not supported by Muse");
+        assert_eq!(summarize_model_error("\u{6b63}\u{5728}\u{6309}\u{7eaf}\u{6587}\u{672c} brief \u{751f}\u{6210} 5 \u{79d2}\u{89c6}\u{9891}", "text_only"), "Muse acknowledged without returning media");
+        assert_eq!(summarize_model_error("\u{4e00}\u{6bb5}\u{672a}\u{77e5}\u{7684}\u{4e2d}\u{6587}\u{56de}\u{590d}\u{5185}\u{5bb9}", "text_only"), "Muse returned text only without media");
+        assert!(!is_streaming_quota_ready("\u{672a}\u{751f}\u{6210} MP4\u{ff0c}\u{89c6}\u{9891}\u{989d}\u{5ea6}\u{5df2}\u{8fbe}\u{4e0a}\u{9650}"));
+        assert!(is_streaming_quota_ready("\u{672a}\u{751f}\u{6210} MP4\u{ff0c}\u{89c6}\u{9891}\u{989d}\u{5ea6}\u{5df2}\u{8fbe}\u{4e0a}\u{9650}\u{ff08}last 7 days limit\u{ff09}"));
+        assert!(is_streaming_quota_ready("\u{5f53}\u{524d}\u{89c6}\u{9891}\u{989d}\u{5ea6}\u{5df2}\u{7528}\u{5b8c}\u{ff0c}\u{8bf7}\u{7a0d}\u{540e}\u{518d}\u{8bd5}\u{3002}"));
 
         let evs = vec![json!({
             "event_name": "delta.presentation",

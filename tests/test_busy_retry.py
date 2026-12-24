@@ -20,19 +20,19 @@ with tempfile.TemporaryDirectory() as home:
 
     # Replies observed from muse.ai on 2026-11-24 while its video backend was overloaded.
     for text in (
-        "没能生成出来，视频服务现在过载了，报了 503，不是规格的问题。",
-        "这次没生成成功 — 视频生成服务暂时过载（503），没有产出视频文件。",
-        "视频生成服务暂时不可用，这次没能生成出来。",
-        "这次没能生成出来：视频生成服务那边返回了错误，重试 3 次后仍不可用，所以没有产出视频。",
-        "抱歉，这次没能生成出来。 刚才尝试生成时，视频服务那边暂时不可用，试了几次都返回了错误。",
+        "\u6ca1\u80fd\u751f\u6210\u51fa\u6765\uff0c\u89c6\u9891\u670d\u52a1\u73b0\u5728\u8fc7\u8f7d\u4e86\uff0c\u62a5\u4e86 503\uff0c\u4e0d\u662f\u89c4\u683c\u7684\u95ee\u9898\u3002",
+        "\u8fd9\u6b21\u6ca1\u751f\u6210\u6210\u529f — \u89c6\u9891\u751f\u6210\u670d\u52a1\u6682\u65f6\u8fc7\u8f7d\uff08503\uff09\uff0c\u6ca1\u6709\u4ea7\u51fa\u89c6\u9891\u6587\u4ef6\u3002",
+        "\u89c6\u9891\u751f\u6210\u670d\u52a1\u6682\u65f6\u4e0d\u53ef\u7528\uff0c\u8fd9\u6b21\u6ca1\u80fd\u751f\u6210\u51fa\u6765\u3002",
+        "\u8fd9\u6b21\u6ca1\u80fd\u751f\u6210\u51fa\u6765\uff1a\u89c6\u9891\u751f\u6210\u670d\u52a1\u90a3\u8fb9\u8fd4\u56de\u4e86\u9519\u8bef\uff0c\u91cd\u8bd5 3 \u6b21\u540e\u4ecd\u4e0d\u53ef\u7528\uff0c\u6240\u4ee5\u6ca1\u6709\u4ea7\u51fa\u89c6\u9891\u3002",
+        "\u62b1\u6b49\uff0c\u8fd9\u6b21\u6ca1\u80fd\u751f\u6210\u51fa\u6765\u3002 \u521a\u624d\u5c1d\u8bd5\u751f\u6210\u65f6\uff0c\u89c6\u9891\u670d\u52a1\u90a3\u8fb9\u6682\u65f6\u4e0d\u53ef\u7528\uff0c\u8bd5\u4e86\u51e0\u6b21\u90fd\u8fd4\u56de\u4e86\u9519\u8bef\u3002",
         "Sorry, the video service is overloaded right now (503). Please try again later.",
     ):
         assert busy(text), text
     for text in (
-        "没生成成功：你所在的国家或地区暂不支持视频生成。",
-        "这个内容违反了使用政策，我不能生成。",
-        "账号额度已用完，暂时无法生成视频。",
-        "我建议的 reconciled 版本： 格式：9:16 竖屏，720x1280",
+        "\u6ca1\u751f\u6210\u6210\u529f\uff1a\u4f60\u6240\u5728\u7684\u56fd\u5bb6\u6216\u5730\u533a\u6682\u4e0d\u652f\u6301\u89c6\u9891\u751f\u6210\u3002",
+        "\u8fd9\u4e2a\u5185\u5bb9\u8fdd\u53cd\u4e86\u4f7f\u7528\u653f\u7b56\uff0c\u6211\u4e0d\u80fd\u751f\u6210\u3002",
+        "\u8d26\u53f7\u989d\u5ea6\u5df2\u7528\u5b8c\uff0c\u6682\u65f6\u65e0\u6cd5\u751f\u6210\u89c6\u9891\u3002",
+        "\u6211\u5efa\u8bae\u7684 reconciled \u7248\u672c\uff1a \u683c\u5f0f\uff1a9:16 \u7ad6\u5c4f\uff0c720x1280",
         "",
     ):
         assert not busy(text), text
@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory() as home:
             for p in reversed(common):
                 p.stop()
 
-    outage = app.MuseServiceBusyError("Muse 媒体服务暂时不可用（上游过载/503）")
+    outage = app.MuseServiceBusyError("Muse \u5a92\u4f53\u670d\u52a1\u6682\u65f6\u4e0d\u53ef\u7528\uff08\u4e0a\u6e38\u8fc7\u8f7d/503\uff09")
 
     def recover(n):
         if n == 1:
@@ -94,14 +94,14 @@ with tempfile.TemporaryDirectory() as home:
     def busy_then_timeout(n):
         if n == 1:
             raise outage
-        raise app.MuseGenerationError("等待生成超时，未出现新的生成结果")
+        raise app.MuseGenerationError("\u7b49\u5f85\u751f\u6210\u8d85\u65f6\uff0c\u672a\u51fa\u73b0\u65b0\u7684\u751f\u6210\u7ed3\u679c")
 
     calls, exc = run(busy_then_timeout, account_id=first["id"])
     assert exc is outage, exc
     print("PASS: a retry that times out still reports the outage")
 
     def refuse(n):
-        raise app.MuseModelRefusalError("模型未生成媒体，仅返回文本: 地区不可用")
+        raise app.MuseModelRefusalError("\u6a21\u578b\u672a\u751f\u6210\u5a92\u4f53\uff0c\u4ec5\u8fd4\u56de\u6587\u672c: \u5730\u533a\u4e0d\u53ef\u7528")
 
     calls, exc = run(refuse, account_id=first["id"])
     assert isinstance(exc, app.MuseModelRefusalError) and calls == ["one"], (exc, calls)

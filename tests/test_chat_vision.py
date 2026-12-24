@@ -99,7 +99,7 @@ class ChatImageExtractionTests(unittest.TestCase):
         messages = app._responses_messages(req)
         self.assertEqual(app.chat_images(messages), [DATA_URL, HTTP_URL])
         # Placeholders keep the text history coherent for images not re-sent.
-        self.assertIn("[图片]", app._content_text(messages[0].content))
+        self.assertIn("[image]", app._content_text(messages[0].content))
 
     def test_ignores_non_user_and_malformed_items(self):
         messages = [
@@ -171,13 +171,13 @@ class ChatVisionEndpointTests(unittest.TestCase):
         self.assertEqual(self.calls[0]["prompt"], "hello")
 
     def test_data_url_is_uploaded_and_prompt_keeps_placeholder(self):
-        content = [{"type": "text", "text": "这张图里有什么？"},
+        content = [{"type": "text", "text": "\u8fd9\u5f20\u56fe\u91cc\u6709\u4ec0\u4e48\uff1f"},
                    {"type": "image_url", "image_url": {"url": DATA_URL}}]
         res = self._post("/v1/chat/completions", self._payload(content))
         self.assertEqual(res["status"], 200, res["body"])
         self.assertEqual(self.calls[0]["images"], [DATA_URL])
-        self.assertIn("[图片]", self.calls[0]["prompt"])
-        self.assertIn("这张图里有什么？", self.calls[0]["prompt"])
+        self.assertIn("[image]", self.calls[0]["prompt"])
+        self.assertIn("\u8fd9\u5f20\u56fe\u91cc\u6709\u4ec0\u4e48\uff1f", self.calls[0]["prompt"])
 
     def test_http_url_is_downloaded_and_normalized(self):
         with patch.object(app.engine, "_normalize_image",
@@ -189,7 +189,7 @@ class ChatVisionEndpointTests(unittest.TestCase):
         self.assertEqual(self.calls[0]["images"], ["data:image/png;base64,aGVsbG8="])
 
     def test_streaming_call_receives_images(self):
-        content = [{"type": "text", "text": "看看"},
+        content = [{"type": "text", "text": "\u770b\u770b"},
                    {"type": "image_url", "image_url": {"url": DATA_URL}}]
         res = self._post("/v1/chat/completions", self._payload(content, stream=True))
         self.assertEqual(res["status"], 200, res["body"])
@@ -200,7 +200,7 @@ class ChatVisionEndpointTests(unittest.TestCase):
     def test_responses_api_input_image_reaches_upload(self):
         res = self._post("/v1/responses", {
             "input": [{"role": "user", "content": [
-                {"type": "input_text", "text": "描述一下"},
+                {"type": "input_text", "text": "\u63cf\u8ff0\u4e00\u4e0b"},
                 {"type": "input_image", "image_url": DATA_URL}]}]})
         self.assertEqual(res["status"], 200, res["body"])
         self.assertEqual(self.calls[0]["images"], [DATA_URL])

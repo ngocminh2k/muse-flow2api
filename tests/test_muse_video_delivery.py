@@ -79,10 +79,10 @@ def wait_case(states, timeout=600, expect="video"):
         return e._wait_attachment("", timeout, expect)
 
 
-refusal = "视频没生成成功：你这个账号所在的国家/地区目前不支持视频生成，这是持续限制。"
+refusal = "\u89c6\u9891\u6ca1\u751f\u6210\u6210\u529f\uff1a\u4f60\u8fd9\u4e2a\u8d26\u53f7\u6240\u5728\u7684\u56fd\u5bb6/\u5730\u533a\u76ee\u524d\u4e0d\u652f\u6301\u89c6\u9891\u751f\u6210\uff0c\u8fd9\u662f\u6301\u7eed\u9650\u5236\u3002"
 try:
     wait_case([
-        {"stop": True, "tail": "正在处理", "path": "/thread/new"},
+        {"stop": True, "tail": "\u6b63\u5728\u5904\u7406", "path": "/thread/new"},
         {"stop": False, "tail": refusal, "path": "/thread/new"},
     ])
 except engine_module.MuseModelRefusalError as exc:

@@ -23,10 +23,10 @@ with tempfile.TemporaryDirectory() as home:
     is_quota = app.MuseEngine._media_quota_exhausted
     is_pending = app.MuseEngine._media_status_pending
     for text in (
-        "这条现在还是生成不了：内置视频通道的滚动 24 小时额度仍在耗尽周期内，我没有重复探额度。",
-        "这条这次没生成出来——是 Muse 内置视频通道的滚动 24 小时额度已经用完了，系统直接返回了限额。",
-        "通道仍返回滚动 24 小时视频额度已耗尽，没有成片文件返回。",
-        "当前视频额度已用完，额度恢复后自动生成并交付这一版。",
+        "\u8fd9\u6761\u73b0\u5728\u8fd8\u662f\u751f\u6210\u4e0d\u4e86\uff1a\u5185\u7f6e\u89c6\u9891\u901a\u9053\u7684\u6eda\u52a8 24 \u5c0f\u65f6\u989d\u5ea6\u4ecd\u5728\u8017\u5c3d\u5468\u671f\u5185\uff0c\u6211\u6ca1\u6709\u91cd\u590d\u63a2\u989d\u5ea6\u3002",
+        "\u8fd9\u6761\u8fd9\u6b21\u6ca1\u751f\u6210\u51fa\u6765——\u662f Muse \u5185\u7f6e\u89c6\u9891\u901a\u9053\u7684\u6eda\u52a8 24 \u5c0f\u65f6\u989d\u5ea6\u5df2\u7ecf\u7528\u5b8c\u4e86\uff0c\u7cfb\u7edf\u76f4\u63a5\u8fd4\u56de\u4e86\u9650\u989d\u3002",
+        "\u901a\u9053\u4ecd\u8fd4\u56de\u6eda\u52a8 24 \u5c0f\u65f6\u89c6\u9891\u989d\u5ea6\u5df2\u8017\u5c3d\uff0c\u6ca1\u6709\u6210\u7247\u6587\u4ef6\u8fd4\u56de\u3002",
+        "\u5f53\u524d\u89c6\u9891\u989d\u5ea6\u5df2\u7528\u5b8c\uff0c\u989d\u5ea6\u6062\u590d\u540e\u81ea\u52a8\u751f\u6210\u5e76\u4ea4\u4ed8\u8fd9\u4e00\u7248\u3002",
         "Sorry, your rolling 24h video quota is exhausted.",
         "Daily video limit reached. Please try again later.",
     ):
@@ -34,9 +34,9 @@ with tempfile.TemporaryDirectory() as home:
         assert not is_pending(text), f"quota reply must not be treated as pending: {text}"
 
     for text in (
-        "已开始使用内置视频通道生成，预计需要 2 分钟。",
-        "滚动 24 小时视频额度已恢复，视频已生成，等待附件加载。",
-        "视频已生成，规格正好：720x1280 竖屏、时长 6 秒。",
+        "\u5df2\u5f00\u59cb\u4f7f\u7528\u5185\u7f6e\u89c6\u9891\u901a\u9053\u751f\u6210\uff0c\u9884\u8ba1\u9700\u8981 2 \u5206\u949f\u3002",
+        "\u6eda\u52a8 24 \u5c0f\u65f6\u89c6\u9891\u989d\u5ea6\u5df2\u6062\u590d\uff0c\u89c6\u9891\u5df2\u751f\u6210\uff0c\u7b49\u5f85\u9644\u4ef6\u52a0\u8f7d\u3002",
+        "\u89c6\u9891\u5df2\u751f\u6210\uff0c\u89c4\u683c\u6b63\u597d\uff1a720x1280 \u7ad6\u5c4f\u3001\u65f6\u957f 6 \u79d2\u3002",
         "",
     ):
         assert not is_quota(text), f"false positive on non-quota text: {text}"
@@ -69,11 +69,11 @@ with tempfile.TemporaryDirectory() as home:
     print("PASS: video scheduler prefers lowest 24h completed video count")
 
     # 3. Rolling cooldown duration calculation & escalation.
-    until1 = app.store.mark_video_cooldown(a1["id"], "滚动 24 小时视频额度已耗尽", mode="quota")
+    until1 = app.store.mark_video_cooldown(a1["id"], "\u6eda\u52a8 24 \u5c0f\u65f6\u89c6\u9891\u989d\u5ea6\u5df2\u8017\u5c3d", mode="quota")
     delta1 = until1 - int(time.time())
     assert 5400 <= delta1 <= 6000, f"expected ~1.5h+5m rolling cooldown, got {delta1}s"
 
-    until2 = app.store.mark_video_cooldown(a1["id"], "仍在耗尽周期内", mode="quota")
+    until2 = app.store.mark_video_cooldown(a1["id"], "\u4ecd\u5728\u8017\u5c3d\u5468\u671f\u5185", mode="quota")
     delta2 = until2 - int(time.time())
     assert delta2 >= 7100, f"expected >=2h escalated cooldown on streak=2, got {delta2}s"
 
@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory() as home:
     print("PASS: rolling cooldown calculation, escalation, and video-only isolation")
 
     # 4. Timeout cooldown distinguishes fresh accounts (20m) vs high-usage accounts (>=1h).
-    u_short = app.store.mark_video_cooldown(a2["id"], "等待生成超时，未出现新的生成结果", mode="timeout")
+    u_short = app.store.mark_video_cooldown(a2["id"], "\u7b49\u5f85\u751f\u6210\u8d85\u65f6\uff0c\u672a\u51fa\u73b0\u65b0\u7684\u751f\u6210\u7ed3\u679c", mode="timeout")
     assert 1100 <= (u_short - int(time.time())) <= 1300, u_short - int(time.time())
     assert app.store.clear_video_cooldown(a2["id"]) is True
     assert app.store.clear_video_cooldown(a1["id"]) is True
@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory() as home:
         sess = cookies["hatch_sess"]
         calls.append(sess)
         if sess == "one":
-            raise app.MuseQuotaExhaustedError("账号视频/媒体额度已耗尽: 滚动 24 小时视频额度已用完")
+            raise app.MuseQuotaExhaustedError("\u8d26\u53f7\u89c6\u9891/\u5a92\u4f53\u989d\u5ea6\u5df2\u8017\u5c3d: \u6eda\u52a8 24 \u5c0f\u65f6\u89c6\u9891\u989d\u5ea6\u5df2\u7528\u5b8c")
         return {"filename": f"{sess}.mp4", "size": 42, "kind": "video"}
 
     with patch.object(app, "_renew_and_persist", side_effect=lambda ident, **_: app.store.get_account(ident)), \
@@ -146,10 +146,10 @@ with tempfile.TemporaryDirectory() as home:
                    "created_at": now - int(22 * 3600), "updated_at": now - int(22 * 3600) + 90},
         "t_quota": {"kind": "video", "account": a1["id"], "status": "failed",
                     "created_at": now - 1800, "updated_at": now - 1700,
-                    "error": "模型未生成媒体，仅返回文本: 滚动 24 小时视频额度已耗尽"},
+                    "error": "\u6a21\u578b\u672a\u751f\u6210\u5a92\u4f53\uff0c\u4ec5\u8fd4\u56de\u6587\u672c: \u6eda\u52a8 24 \u5c0f\u65f6\u89c6\u9891\u989d\u5ea6\u5df2\u8017\u5c3d"},
         "t_restart": {"kind": "video", "account": a1["id"], "status": "failed",
                       "created_at": now - 60, "updated_at": now - 30,
-                      "error": "服务重启中断了任务，请重新提交"},
+                      "error": "\u670d\u52a1\u91cd\u542f\u4e2d\u65ad\u4e86\u4efb\u52a1\uff0c\u8bf7\u91cd\u65b0\u63d0\u4ea4"},
     }
     app.store.seed_video_history_from_tasks()
     assert len(a1_obj["video_timestamps"]) == 1, a1_obj["video_timestamps"]
@@ -161,7 +161,7 @@ with tempfile.TemporaryDirectory() as home:
     app.store.clear_video_cooldown(a2["id"])
     app.store.clear_video_cooldown(a3["id"])
     now = int(time.time())
-    u7_1 = app.store.mark_video_cooldown(a1["id"], "近 7 天视频额度已达上限", mode="quota")
+    u7_1 = app.store.mark_video_cooldown(a1["id"], "\u8fd1 7 \u5929\u89c6\u9891\u989d\u5ea6\u5df2\u8fbe\u4e0a\u9650", mode="quota")
     assert 6 * 3600 - 30 <= (u7_1 - now) <= 6 * 3600 + 30, f"1st 7d hit must cool 6h, got {u7_1 - now}s"
     u7_2 = app.store.mark_video_cooldown(a1["id"], "last 7 days limit reached", mode="quota")
     assert 12 * 3600 - 30 <= (u7_2 - now) <= 12 * 3600 + 30, f"2nd 7d hit must cool 12h, got {u7_2 - now}s"
@@ -191,9 +191,9 @@ with tempfile.TemporaryDirectory() as home:
     assert picked_recovered["id"] == a1["id"], f"recovered account should rejoin healthy pool, got {picked_recovered}"
 
     # 9. Streaming fail-fast quota readiness waits for window phrase before cancelling.
-    assert not app.MuseEngine._streaming_quota_ready("未生成 MP4，视频额度已达上限")
-    assert app.MuseEngine._streaming_quota_ready("未生成 MP4，视频额度已达上限（last 7 days limit）")
-    assert app.MuseEngine._streaming_quota_ready("当前视频额度已用完，请稍后再试。")
+    assert not app.MuseEngine._streaming_quota_ready("\u672a\u751f\u6210 MP4\uff0c\u89c6\u9891\u989d\u5ea6\u5df2\u8fbe\u4e0a\u9650")
+    assert app.MuseEngine._streaming_quota_ready("\u672a\u751f\u6210 MP4\uff0c\u89c6\u9891\u989d\u5ea6\u5df2\u8fbe\u4e0a\u9650\uff08last 7 days limit\uff09")
+    assert app.MuseEngine._streaming_quota_ready("\u5f53\u524d\u89c6\u9891\u989d\u5ea6\u5df2\u7528\u5b8c\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\u3002")
     print("PASS: 7d escalation (6h/12h/24h), anti-inversion scheduling, and streaming fail-fast")
 
     # 10. Separate schedulers: Image/Chat uses weekly token quota, Video uses rolling 7d + 24h video counts.

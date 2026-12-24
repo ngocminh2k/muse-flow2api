@@ -19,7 +19,7 @@ def main() -> None:
         (tmp / "version.json").write_text(json.dumps({
             "version": "2.0.2",
             "updated_at": "2026-12-22",
-            "highlights": ["2.0.2：old"],
+            "highlights": ["2.0.2: old"],
             "highlights_en": ["2.0.2: old"],
             "highlights_vi": ["2.0.2: old"],
         }), encoding="utf-8")
@@ -63,7 +63,7 @@ def main() -> None:
         else:
             raise AssertionError("Expected SystemExit on forbidden punctuation")
 
-        v_data["highlights"] = ["2.0.3: 包含中文"]
+        v_data["highlights"] = ["2.0.3: \u5305\u542b\u4e2d\u6587"]
         v_data["highlights_vi"] = ["2.0.3: ok"]
         (tmp / "version.json").write_text(json.dumps(v_data), encoding="utf-8")
         try:

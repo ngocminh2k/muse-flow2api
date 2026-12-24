@@ -72,6 +72,8 @@ def build_html() -> str:
     if not DIST_HTML.is_file():
         raise FileNotFoundError(f"Expected Vite singlefile output missing: {DIST_HTML}")
     raw = DIST_HTML.read_text(encoding="utf-8").rstrip("\n")
+    # The minifier turns \uXXXX escapes back into raw CJK; re-escape them (they only occur inside JS).
+    raw = re.sub(r"[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]", lambda m: f"\\u{ord(m[0]):04x}", raw)
     digest = compute_web_hash()
     return f"{raw}\n<!-- web-src-sha256:{digest} -->\n"
 

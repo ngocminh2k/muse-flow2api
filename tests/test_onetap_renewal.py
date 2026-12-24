@@ -208,13 +208,13 @@ def test_issue84_two_stage_renavigate_and_issue85_multistage_stream():
     eng2 = app.MuseEngine(SimpleNamespace(profile_dir=os.environ["MUSE2API_HOME"], login_wait=1, chat_timeout=30))
     polls = (
         [(0, "", False)]
-        + [(1, "我先查一下记录…", True)] * 120
-        + [(1, "我先查一下记录…\n排查完毕：一切正常。", False)] * 12
+        + [(1, "\u6211\u5148\u67e5\u4e00\u4e0b\u8bb0\u5f55…", True)] * 120
+        + [(1, "\u6211\u5148\u67e5\u4e00\u4e0b\u8bb0\u5f55…\n\u6392\u67e5\u5b8c\u6bd5\uff1a\u4e00\u5207\u6b63\u5e38\u3002", False)] * 12
     )
     poll_iter = iter(polls)
-    with patch.object(eng2, "_poll_chat", side_effect=lambda: next(poll_iter, (1, "我先查一下记录…\n排查完毕：一切正常。", False))),          patch.object(eng2, "_send"),          patch("time.sleep", return_value=None):
-        joined = "".join(eng2._chat_stream_turn("帮我排查", 30, None))
-    assert "排查完毕：一切正常。" in joined, joined
+    with patch.object(eng2, "_poll_chat", side_effect=lambda: next(poll_iter, (1, "\u6211\u5148\u67e5\u4e00\u4e0b\u8bb0\u5f55…\n\u6392\u67e5\u5b8c\u6bd5\uff1a\u4e00\u5207\u6b63\u5e38\u3002", False))),          patch.object(eng2, "_send"),          patch("time.sleep", return_value=None):
+        joined = "".join(eng2._chat_stream_turn("\u5e2e\u6211\u6392\u67e5", 30, None))
+    assert "\u6392\u67e5\u5b8c\u6bd5\uff1a\u4e00\u5207\u6b63\u5e38\u3002" in joined, joined
 
 
 if __name__ == "__main__":

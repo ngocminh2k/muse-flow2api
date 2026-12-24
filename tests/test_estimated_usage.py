@@ -20,7 +20,7 @@ import app  # noqa: E402
 from fastapi import Response  # noqa: E402
 
 PROMPT = "Say hello"
-REPLY = ["Hello ", "world, ", "你好"]
+REPLY = ["Hello ", "world, ", "\u4f60\u597d"]
 
 
 def fake_stream(*args, **kwargs):
@@ -83,8 +83,8 @@ class EstimatedUsageTests(unittest.TestCase):
         self.assertEqual(app.estimate_tokens(None), 0)
         self.assertEqual(app.estimate_tokens("abcd"), 1)
         self.assertEqual(app.estimate_tokens("abcde"), 2)
-        self.assertEqual(app.estimate_tokens("你好"), 2)
-        self.assertEqual(app.estimate_tokens("hi 你好"), 3)   # "hi " -> 1, two CJK -> 2
+        self.assertEqual(app.estimate_tokens("\u4f60\u597d"), 2)
+        self.assertEqual(app.estimate_tokens("hi \u4f60\u597d"), 3)   # "hi " -> 1, two CJK -> 2
 
     def test_default_keeps_zero_usage_and_no_header(self):
         body, resp = self.chat()

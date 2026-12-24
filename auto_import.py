@@ -116,8 +116,9 @@ LOGIN_SELECTORS: dict[str, Any] = {
         "đăng nhập",
         "xác minh",
         "xác nhận",
-        "继续",
-        "登录",
+        # Escaped Chinese below matches Chinese login page buttons ("Continue", "Log in").
+        "\u7ee7\u7eed",
+        "\u767b\u5f55",
     ),
     # Read-only challenge detection. Matching any marker pauses autofill for manual action.
     "challenge_selectors": (

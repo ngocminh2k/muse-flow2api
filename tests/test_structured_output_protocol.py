@@ -422,8 +422,8 @@ class StructuredOutputAndToolProtocolTests(unittest.TestCase):
             self.assertEqual(st_mt, 200, b_mt)
             self.assertIn('{"mode": "op", "ops": [{"name": "read_file", "args": {"path": "README.md"}}]}', seen_openai[0])
             self.assertIn("Operation result (read_file):\n# Hello", seen_openai[0])
-            self.assertNotIn("【工具执行结果】", seen_openai[0])
-            self.assertNotIn("【请求调用工具】", seen_openai[0])
+            self.assertNotIn("[Tool result]", seen_openai[0])
+            self.assertNotIn("[Tool call request]", seen_openai[0])
 
         seen_anth: list[str] = []
 
@@ -446,8 +446,8 @@ class StructuredOutputAndToolProtocolTests(unittest.TestCase):
             self.assertEqual(st_ma, 200, b_ma)
             self.assertIn('{"mode": "op", "ops": [{"name": "read_file", "args": {"path": "README.md"}}]}', seen_anth[0])
             self.assertIn("Operation result (read_file):\n# Hello", seen_anth[0])
-            self.assertNotIn("【调用工具", seen_anth[0])
-            self.assertNotIn("【工具结果】", seen_anth[0])
+            self.assertNotIn("[Call tool", seen_anth[0])
+            self.assertNotIn("[Tool output]", seen_anth[0])
 
 
 if __name__ == "__main__":

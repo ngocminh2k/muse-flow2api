@@ -1,0 +1,637 @@
+"""Host-side bridge: generate one image or video in Google Flow through the user's logged-in ego-browser.
+
+Run on the Windows HOST (not in Docker):  python tools/flow_bridge.py
+Self-check (no network):                  python tools/flow_bridge.py --selftest
+"""
+from __future__ import annotations
+
+import base64
+import hmac
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HOST, PORT = "127.0.0.1", 18701
+RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4")
+VIDEO_RATIOS = ("16:9", "9:16")
+MAX_PROMPT = 4000
+MAX_BODY = 64 * 1024
+BUSY = threading.Lock()  # ponytail: one job at a time; a queue if callers ever need it
+DEFAULT_PROFILES = "flow_01,flow_02,flow_03"
+# Auto moves to the next profile only for these: nothing was generated or charged.
+SWITCH = ("not_signed_in", "no_access", "no_profile", "no_credits")
+NO_PROFILE = "no Flow profile is selected: tick at least one in the admin UI under Flow accounts"
+NO_CREDITS = re.compile(r"(?:not|n't) (?:have )?enough (?:\w+ )?credits|insufficient (?:\w+ )?credits"
+                        r"|out of (?:\w+ )?credits|không (?:có )?đủ (?:số )?tín dụng|hết tín dụng")
+POLICY = re.compile(r"polic|guideline|violat|chính sách|vi phạm|nguyên tắc")
+FAILURE = re.compile(r"something went wrong|\berror\b|\bfail(?:ed|ure|s)?\b"
+                     r"|(?<!xin )\blỗi\b|không thành công|thất bại")
+CANNOT = re.compile(r"\bcan't\b|\bcannot\b|\bunable\b|không thể")
+
+SCRIPT = r"""
+const fs = await import("node:fs/promises");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let approved = false, credits = null, reply = "";
+const fail = (flow, message) => { throw Object.assign(new Error(message), { flow }); };
+try {
+  const deadline = Date.now() + TIMEOUT * 1000;
+  // Never the default profile: a missing name fails instead of falling back to it.
+  const profile = (await profiles()).find((p) => p.name === PROFILE && !p.isDefault);
+  if (!profile) fail("no_profile", "ego-browser profile not found: " + PROFILE);
+  const task = await createTaskSpace(SPACE, { profileId: profile.id });
+  const page = task.page("p1");
+  await page.goto("https://flow.google.com");
+  const skip = "loc=role:button[name='Skip']";
+  try {
+    await page.waitForSelector(skip, { timeout: 8000 });
+    await page.click(skip);
+  } catch {} // no onboarding overlay
+  const box = 'loc=css:[contenteditable="true"]';
+  try {
+    await page.waitForSelector(box, { timeout: 30000 });
+  } catch {
+    if (new URL(await page.url()).hostname === "accounts.google.com")
+      fail("not_signed_in", "not signed in to Google");
+    fail("no_access", "no access to Google Flow (the composer never appeared)");
+  }
+  await page.click(box);
+  await page.keyboard.insertText(TEXT);
+  const before = await page.evaluate(() => [...document.images].map((i) => i.src));
+  await page.click('loc=css:button[aria-label="Start generation"], button[aria-label="Bắt đầu tạo"]');
+  const tail = async () => " | page: " + await page.evaluate(() => document.body.innerText.slice(-300));
+  // Everything on the page belongs to this request: each job is a new project.
+  const probe = () => page.evaluate(() => {
+    if (!location.pathname.includes("/project/")) return null;
+    const norm = (s) => (s || "").normalize("NFC").replace(/\u2019/g, "'").trim();
+    const labels = [...document.querySelectorAll("button[aria-label]")]
+      .map((b) => b.getAttribute("aria-label").normalize("NFC"));
+    const replies = [...document.querySelectorAll("flow-chat-feed flow-a2ui-message-renderer")]
+      .map((r) => norm(r.innerText)).filter(Boolean);
+    // Spend approval: the question sits in the block around the radio group.
+    const group = [...document.querySelectorAll('[role="radiogroup"], mat-radio-group')]
+      .find((g) => /Từ chối|\bReject\b/.test(norm(g.innerText)));
+    let el = group;
+    for (let i = 0; i < 3 && el?.parentElement && !/tín dụng|credit/i.test(norm(el.innerText)); i++) el = el.parentElement;
+    const tiles = [...document.querySelectorAll("flow-video-tile")];
+    return {
+      idle: labels.some((l) => l === "Start generation" || l === "Bắt đầu tạo") &&
+        !labels.some((l) => l === "Stop" || l === "Dừng"),
+      reply: replies.at(-1) || "",
+      question: el ? norm(el.innerText) : null,
+      vi: !!group && norm(group.innerText).includes("Từ chối"),
+      tiles: tiles.length,
+      tileText: norm(tiles.map((t) => t.innerText).join(" ")),
+      thumbnail: !!document.querySelector("flow-video-tile img.thumbnail"),
+    };
+  });
+  const FAILED = /generation failed|failed to generate|(couldn't|could not|unable to) generate|something went wrong|violat|policy|không thể tạo|không thành công|đã xảy ra lỗi|vi phạm|chính sách/i;
+  const grace = KIND === "video" ? 15000 : 30000;
+  let idleSince = null;
+  const playerSrc = () => page.evaluate(() => {
+    const url = document.querySelector("flow-video-tile video")?.currentSrc;
+    return url && url.startsWith("https://flow.google.com/asb/") ? url : null;
+  });
+  const findVideo = async () => {
+    // Already playing: clicking again would only pause it.
+    const playing = await playerSrc();
+    if (playing) return playing;
+    const at = await page.evaluate(() => {
+      if (!location.pathname.includes("/project/")) return null;
+      const tile = document.querySelector("flow-video-tile img.thumbnail")?.closest("flow-video-tile");
+      if (!tile) return null;
+      tile.scrollIntoView({ block: "center" });
+      const r = tile.getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    });
+    if (!at) return null;
+    // The <video> only exists after a click on the tile; hovering does nothing in the chat feed.
+    await page.mouse.click(at.x, at.y);
+    await sleep(3000);
+    return await playerSrc();
+  };
+  const findImage = () => {
+    const [w, h] = RATIO.split(":").map(Number);
+    return page.evaluate(({ before, want }) => {
+      if (!location.pathname.includes("/project/")) return null;
+      const hit = [...document.images].find((i) =>
+        i.complete && i.naturalWidth > 300 &&
+        i.src.startsWith("https://flow.google.com/asb/") && !before.includes(i.src) &&
+        Math.abs(i.naturalWidth / i.naturalHeight / want - 1) < 0.08);
+      return hit ? hit.src : null;
+    }, { before, want: w / h });
+  };
+  const waitForMedia = async () => {
+    while (Date.now() < deadline) {
+      await sleep(3000);
+      const state = await probe();
+      if (!state) continue;
+      reply = state.reply || reply;
+      if (state.question && !approved) {
+        idleSince = null;
+        if (KIND !== "video") continue;
+        const question = state.question;
+        const videos = [...question.matchAll(/(?<![\d.,])(\d+(?:[.,]\d+)?)\s*video/gi)].map((m) => m[1]);
+        const price = question.match(/(\d+(?:[.,]\d+)?)\s*(?:tín dụng|credit)/i);
+        if (!price || !videos.length || videos.some((n) => n !== "1")) {
+          await page.click(`loc=role:radio[name="${state.vi ? "Từ chối" : "Reject"}"]`);
+          fail("error", "Rejected the spend approval: " + question.slice(0, 600));
+        }
+        approved = true; // set before clicking: never approve twice
+        credits = Number(price[1].replace(",", "."));
+        await page.click(`loc=role:radio[name="${state.vi ? "Phê duyệt" : "Approve"}"]`);
+        continue;
+      }
+      const src = await (KIND === "video" ? findVideo() : findImage());
+      if (src) return src;
+      if (!state.idle) { idleSince = null; continue; }
+      idleSince ??= Date.now();
+      if (Date.now() - idleSince < grace || state.thumbnail) continue;
+      // Once approved (or a tile exists) a render takes minutes: idle alone proves nothing.
+      if (!approved && !state.tiles) {
+        if (state.reply) fail("declined", "Flow did not start a generation");
+      } else if (FAILED.test(state.reply + " " + state.tileText)) {
+        reply = state.reply || state.tileText;
+        fail("failed", "Flow reported that the generation failed");
+      }
+    }
+    fail("timeout", `Timed out waiting for the generated ${KIND}` + (reply ? "" : await tail()));
+  };
+  const src = await waitForMedia();
+  if (KIND === "video") {
+  // fetch() from the Flow page fails on CORS: follow the redirect in a tab, then fetch same-origin.
+    const p2 = await task.newPage();
+    try {
+      await p2.goto(src, { timeout: 30000 });
+      const res = await p2.fetch(await p2.url(), { saveAs: OUT, timeout: 120000 });
+      if (!res.ok) throw new Error("Video download failed: HTTP " + res.status);
+    } finally {
+      await p2.close();
+    }
+    await fs.writeFile(OUT + ".json", JSON.stringify({ mime: "video/mp4", credits }), "utf8");
+  } else {
+  const dataUrl = await page.evaluate(async (url) => {
+    const res = await fetch(url, { credentials: "include" });
+    if (!res.ok) throw new Error("Image download failed: HTTP " + res.status);
+    const blob = await res.blob();
+    return await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  }, src);
+  const [head, b64] = dataUrl.split(",", 2);
+  await fs.writeFile(OUT, Buffer.from(b64, "base64"));
+  await fs.writeFile(OUT + ".json", JSON.stringify({ mime: head.slice(5).split(";")[0] }), "utf8");
+  }
+} catch (err) {
+  await fs.writeFile(OUT + ".json", JSON.stringify({ error: String((err && err.message) || err),
+    code: (err && err.flow) || "error", reply: reply.slice(0, 600), credits, approved }), "utf8");
+}
+"""
+
+CLEANUP = r"""
+const task = await useTaskSpace(SPACE);
+await task.finish({ keep: [] });
+"""
+
+
+# Lists profiles only: no task space, so no profile is opened or signed in to.
+PROFILES_SCRIPT = r"""
+const fs = await import("node:fs/promises");
+const list = (await profiles()).map((p) => ({ id: p.id, name: p.name, isDefault: !!p.isDefault }));
+await fs.writeFile(OUT, JSON.stringify(list), "utf8");
+"""
+
+
+def ego_profiles() -> list[dict]:
+    """Asked from ego-browser every time: never cached."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        out = Path(tmp, "profiles.json")
+        output = run_ego(build_script(PROFILES_SCRIPT, OUT=out.as_posix()), tmp, 15)
+        if not out.is_file():
+            raise RuntimeError("ego-browser listed no profiles: " + output[-400:])
+        return json.loads(out.read_text(encoding="utf-8"))
+
+
+def flow_profiles() -> list[dict]:
+    """Live profiles marked with the saved selection (by id, so a rename keeps it), then missing ones.
+
+    Nothing saved: FLOW_PROFILES names. An unreadable selection file selects nothing.
+    """
+    try:
+        saved = [{"id": str(p["id"]), "name": str(p["name"])}
+                 for p in json.loads(SELECTION.read_text(encoding="utf-8"))["selected"]]
+        key = "id"
+    except FileNotFoundError:
+        saved, key = [{"id": None, "name": name} for name in PROFILES], "name"
+    except (OSError, ValueError, KeyError, TypeError):
+        saved, key = [], "id"
+    wanted = {p[key] for p in saved}
+    # The default profile is never usable.
+    live = [{**p, "selected": not p["isDefault"] and p[key] in wanted, "missing": False}
+            for p in sorted(ego_profiles(), key=lambda p: p["name"].casefold())]  # listed order = Auto order
+    found = {p[key] for p in live}
+    return live + [{**p, "isDefault": False, "selected": True, "missing": True}
+                   for p in saved if p[key] not in found]
+
+
+def selected_profiles() -> list[str]:
+    """Names usable right now, in listed order."""
+    return [p["name"] for p in flow_profiles() if p["selected"] and not p["missing"]]
+
+
+def build_script(body: str, **values) -> str:
+    """Inputs enter the script only as JSON literals (ASCII-escaped), never as code."""
+    return "".join(f"const {k} = {json.dumps(v)};\n" for k, v in values.items()) + body
+
+
+def ego_dirs() -> list[Path]:
+    """Where ego lite may be installed: registry entries, then the standard folders (Windows)."""
+    if os.name != "nt":
+        return []
+    import winreg
+    found = []
+    current = r"SOFTWARE\Microsoft\Windows\CurrentVersion"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for key, value in ((rf"{current}\App Paths\ego.exe", ""),
+                           (rf"{current}\Uninstall\Citro Labs ego lite", "InstallLocation")):
+            try:
+                with winreg.OpenKey(hive, key) as opened:
+                    text = str(winreg.QueryValueEx(opened, value)[0]).strip('"')
+            except OSError:
+                continue
+            if text:
+                found.append(Path(text) if value else Path(text).parent)
+    return found + [Path(os.environ[name], "Citro Labs", "ego lite", "Application")
+                    for name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA") if os.environ.get(name)]
+
+
+def find_ego() -> str | None:
+    """ego-browser from PATH, else from the install. Resolved per call, so upgrades keep working."""
+    exe = shutil.which("ego-browser")
+    if exe or os.name != "nt":
+        return exe
+    candidates = [Path.home() / ".local/share/ego/active_version_dir/ego-browser.exe"]
+    for base in ego_dirs():
+        versions = sorted((p for p in base.glob("*") if re.fullmatch(r"\d+(\.\d+)+", p.name)),
+                          key=lambda p: [int(n) for n in p.name.split(".")], reverse=True)
+        candidates += [folder / "ego-browser.exe" for folder in (base / "Current", *versions)]
+    return next((str(p) for p in candidates if p.is_file()), None)
+
+
+def start_ego_lite() -> None:
+    """Open ego lite when it is installed and not running."""
+    app = next((p / "ego.exe" for p in ego_dirs() if (p / "ego.exe").is_file()), None)
+    if not app:
+        return
+    running = subprocess.run(["tasklist", "/FI", "IMAGENAME eq ego.exe", "/NH"], capture_output=True,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+    if b"ego.exe" not in running.stdout.lower():
+        os.startfile(app)
+        time.sleep(5)
+
+
+def run_ego(script: str, workdir: str, timeout: float) -> str:
+    """Run one ego-browser round; return its output. Kills the process tree on timeout."""
+    exe = find_ego()
+    if not exe:
+        raise RuntimeError("ego-browser not found: install ego lite from https://lite.ego.app/")
+    start_ego_lite()
+    cmd = [exe, "nodejs"]
+    if exe.lower().endswith((".cmd", ".bat")):
+        cmd = [os.environ.get("COMSPEC", "cmd.exe"), "/c", *cmd]
+    path = Path(workdir, f"round-{uuid.uuid4().hex}.mjs")
+    path.write_text(script, encoding="utf-8")
+    log = path.with_suffix(".log")
+    # Output goes to a file, not a pipe: a surviving grandchild cannot hang us.
+    with path.open("rb") as stdin, log.open("wb") as out:
+        proc = subprocess.Popen(cmd, stdin=stdin, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+            proc.kill()
+            proc.wait()
+            raise RuntimeError("ego-browser timed out") from None
+    return log.read_text(encoding="utf-8", errors="replace")
+
+
+def classify(code: str, reply: str, message: str = "") -> tuple[int, str]:
+    """HTTP status and message for a failed attempt; reply is Flow's own text."""
+    if code in ("not_signed_in", "no_access", "no_profile"):
+        return 503, message
+    if code == "timeout":
+        return 504, message + (f" | last Flow reply: {reply}" if reply else "")
+    if code not in ("declined", "failed"):
+        return 502, message
+    text = unicodedata.normalize("NFC", reply).lower().replace("\u2019", "'")
+    status = next((status for pattern, status in ((NO_CREDITS, 402), (POLICY, 400), (FAILURE, 502), (CANNOT, 400))
+                   if pattern.search(text)), 502)
+    return status, f"{message}: {reply}"
+
+
+def build_text(prompt: str, ratio: str, kind: str, duration: int | None, resolution: str | None) -> str:
+    if kind == "video":
+        return f"create 1 video {duration} seconds, {ratio}, {resolution}. {prompt}"
+    return f"Tạo đúng 1 hình ảnh: {prompt}, tỉ lệ {ratio}"
+
+
+def generate(prompt: str, ratio: str, timeout: int, kind: str, duration: int | None,
+             resolution: str | None, profile: str) -> tuple[int, dict, str]:
+    """One attempt on one profile: (HTTP status, body, outcome code)."""
+    space = f"flow-{kind}-{uuid.uuid4().hex}"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        out = Path(tmp, "media.bin")
+        meta = Path(tmp, "media.bin.json")
+        try:
+            output = run_ego(build_script(SCRIPT, TEXT=build_text(prompt, ratio, kind, duration, resolution),
+                                          RATIO=ratio, TIMEOUT=timeout, SPACE=space, OUT=out.as_posix(),
+                                          KIND=kind, PROFILE=profile), tmp,
+                             timeout + (240 if kind == "video" else 60))  # video: extra download
+            if not meta.is_file():
+                raise RuntimeError("ego-browser produced no result: " + output[-400:])
+            result = json.loads(meta.read_text(encoding="utf-8"))
+            if result.get("credits") is not None:
+                print(f"flow {kind}: approved {result['credits']} credits", flush=True)
+            if "error" in result:
+                code = result.get("code", "error")
+                status, message = classify(code, result.get("reply", ""), result["error"])
+                if status == 402 and code == "declined" and not result.get("approved"):
+                    code = "no_credits"
+                return status, {"error": message}, code
+            data = out.read_bytes()
+            if kind == "video" and data[4:8] != b"ftyp":
+                raise RuntimeError("downloaded file is not an MP4")
+            body = {"b64": base64.b64encode(data).decode(), "mime": result["mime"]}
+            if kind == "video":
+                body["credits"] = result.get("credits")
+            return 200, body, "ok"
+        finally:
+            try:
+                run_ego(build_script(CLEANUP, SPACE=space), tmp, 60)
+            except Exception:  # noqa: BLE001 - cleanup is best effort
+                pass
+
+
+def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | None,
+            resolution: str | None, profile: str | None, attempt=generate) -> tuple[int, dict]:
+    """An explicit profile is tried alone; Auto walks the list while SWITCH allows it."""
+    names = [profile] if profile else selected_profiles()
+    if not names:
+        return 400, {"error": NO_PROFILE}
+    deadline = time.monotonic() + timeout
+    for name in names:
+        left = max(30, int(deadline - time.monotonic()))
+        try:
+            status, body, code = attempt(prompt, ratio, left, kind, duration, resolution, name)
+        except Exception as exc:  # noqa: BLE001
+            status, body, code = 502, {"error": str(exc)}, "error"
+        print(f"flow {kind}: profile {name}: {code} {status}", flush=True)
+        if code not in SWITCH:
+            break
+    if "error" in body:
+        body["error"] = f"profile {name}: {body['error']}"
+    return status, {**body, "profile": name}
+
+
+def parse_job(data: object) -> tuple[str, str, int, str, int | None, str | None, str | None]:
+    if not isinstance(data, dict):
+        raise ValueError("body must be a JSON object")
+    prompt, ratio, timeout = data.get("prompt"), data.get("ratio"), data.get("timeout", 240)
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT:
+        raise ValueError(f"prompt must be a non-empty string of at most {MAX_PROMPT} characters")
+    kind = data.get("kind", "image")
+    if kind not in ("image", "video"):
+        raise ValueError("kind must be image or video")
+    ratios = VIDEO_RATIOS if kind == "video" else RATIOS
+    if ratio not in ratios:
+        raise ValueError("ratio must be one of " + ", ".join(ratios))
+    if not isinstance(timeout, int):
+        raise ValueError("timeout must be an integer")
+    duration = resolution = None
+    if kind == "video":
+        duration, resolution = data.get("duration", 5), data.get("resolution", "720p")
+        if type(duration) is not int or not 3 <= duration <= 10:
+            raise ValueError("duration must be an integer from 3 to 10")
+        if resolution not in ("360p", "720p"):
+            raise ValueError("resolution must be 360p or 720p")
+    profile = data.get("profile")
+    allowed = selected_profiles()
+    if not allowed:
+        raise ValueError(NO_PROFILE)
+    if profile in (None, "", "auto"):
+        profile = None
+    elif profile not in allowed:
+        raise ValueError("profile must be auto or one of " + ", ".join(allowed))
+    return prompt, ratio, min(600, max(30, timeout)), kind, duration, resolution, profile
+
+
+def load_env(name: str) -> str:
+    """The environment, else the repo's .env."""
+    found = os.environ.get(name, "").strip()
+    env = Path(__file__).resolve().parent.parent / ".env"
+    if not found and env.is_file():
+        for line in env.read_text(encoding="utf-8-sig").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip() == name:
+                found = value.strip().strip("\"'")
+    return found
+
+
+PROFILES = [p.strip() for p in (load_env("FLOW_PROFILES") or DEFAULT_PROFILES).split(",") if p.strip()]
+SELECTION = Path(__file__).resolve().parent.parent / "data" / "flow_profiles.json"  # written by app.py
+
+
+class Handler(BaseHTTPRequestHandler):
+    token = ""
+    timeout = 30  # socket timeout for slow clients
+
+    def reply(self, status: int, body: dict) -> None:
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def authorized(self) -> bool:
+        auth = self.headers.get("Authorization", "").encode("utf-8", "replace")
+        return hmac.compare_digest(auth, f"Bearer {self.token}".encode())
+
+    def do_GET(self) -> None:
+        if not self.authorized():
+            return self.reply(401, {"error": "unauthorized"})
+        if self.path != "/profiles":
+            return self.reply(404, {"error": "not found"})
+        try:
+            self.reply(200, {"profiles": flow_profiles()})
+        except Exception as exc:  # noqa: BLE001
+            self.reply(502, {"error": str(exc)})
+
+    def do_POST(self) -> None:
+        if not self.authorized():
+            return self.reply(401, {"error": "unauthorized"})
+        if self.path != "/generate":
+            return self.reply(404, {"error": "not found"})
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+            if not 0 < length <= MAX_BODY:
+                raise ValueError("invalid body size")
+            job = parse_job(json.loads(self.rfile.read(length).decode("utf-8")))
+        except ValueError as exc:
+            return self.reply(400, {"error": str(exc)})
+        except Exception as exc:  # noqa: BLE001 - ego-browser unavailable
+            return self.reply(503, {"error": f"could not list ego-browser profiles: {exc}"})
+        if not BUSY.acquire(blocking=False):
+            return self.reply(429, {"error": "a Flow generation is already running"})
+        try:
+            status, body = run_job(*job)
+        except Exception as exc:  # noqa: BLE001
+            status, body = 502, {"error": str(exc)}
+        finally:
+            BUSY.release()
+        self.reply(status, body)
+
+
+def selftest() -> None:
+    global SELECTION
+    SELECTION = Path(tempfile.gettempdir(), f"no-selection-{uuid.uuid4().hex}.json")  # ignore the real one
+    live = [{"id": n, "name": n, "isDefault": False} for n in PROFILES]
+    globals()["ego_profiles"] = lambda: live  # never the real browser
+    hostile = 'a "b" \'c\' `d` ${process.exit(1)}\n\\ </script> \u2028 tiếng Việt'
+    script = build_script("// body\n", PROMPT=hostile)
+    first, rest = script.split("\n", 1)
+    assert rest == "// body\n" and first.isascii()
+    assert json.loads(first.removeprefix("const PROMPT = ").removesuffix(";")) == hostile
+    assert parse_job({"prompt": "x", "ratio": "1:1", "timeout": 5}) == ("x", "1:1", 30, "image", None, None, None)
+    assert parse_job({"prompt": "x", "ratio": "9:16", "kind": "video"}) == ("x", "9:16", 240, "video", 5, "720p", None)
+    video = {"prompt": "x", "ratio": "16:9", "kind": "video"}
+    assert parse_job({**video, "duration": 10, "resolution": "360p"})[4:6] == (10, "360p")
+    for bad in ({"prompt": " ", "ratio": "1:1"}, {"prompt": "x", "ratio": "2:1"}, [],
+                {"prompt": "x", "ratio": "1:1", "kind": "video"}, {"prompt": "x", "ratio": "1:1", "kind": "audio"},
+                *({**video, "duration": d} for d in (0, 2, 11, "5", 5.0, True, None)),
+                *({**video, "resolution": r} for r in ("1080p", "", None))):
+        try:
+            parse_job(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    for given in ("", "auto", None, *PROFILES):
+        assert parse_job({**video, "profile": given})[6] == (given if given in PROFILES else None)
+    for given in ("Default", "flow_99", 0, False, ["auto"]):
+        try:
+            parse_job({**video, "profile": given})
+        except ValueError:
+            continue
+        raise AssertionError(given)
+    # The list is live; the saved selection follows ids through rename, delete and add.
+    def ego(*pairs):
+        live[:] = [{"id": i, "name": n, "isDefault": i == "0"} for i, n in pairs]
+
+    def marks():
+        return [(p["name"], p["selected"], p["missing"]) for p in flow_profiles()]
+
+    def refused(given):
+        try:
+            parse_job({**video, "profile": given})
+        except ValueError:
+            return True
+        return False
+
+    ego(("0", "main"), ("1", "x"), ("2", "y"))
+    try:
+        SELECTION.write_text(json.dumps({"selected": [{"id": "1", "name": "x"}, {"id": "0", "name": "main"}]}),
+                             encoding="utf-8")
+        assert selected_profiles() == ["x"] and refused("y") and refused("main") and not refused("x")
+        ego(("0", "main"), ("1", "renamed"), ("2", "y"), ("3", "new"))
+        assert marks() == [("main", False, False), ("new", False, False), ("renamed", True, False),
+                           ("y", False, False)]
+        assert not refused("renamed") and refused("x") and refused("new")
+        ego(("0", "main"), ("2", "y"))
+        assert marks()[-1] == ("x", True, True) and selected_profiles() == [] and refused("x")
+        for text in ('{"selected": []}', "junk"):
+            SELECTION.write_text(text, encoding="utf-8")
+            assert refused(None) and run_job("x", "1:1", 60, "image", None, None, None)[0] == 400, text
+    finally:
+        SELECTION.unlink(missing_ok=True)
+    assert build_text("p", "16:9", "video", 5, "360p") == "create 1 video 5 seconds, 16:9, 360p. p"
+    for reply, status in (
+            ("You don\u2019t have enough credits to make this.", 402), ("Bạn không đủ tín dụng.", 402),
+            ("Insufficient AI credits", 402), ("This may violate our policies.", 400),
+            ("Xin lỗi, yêu cầu vi phạm chính sách.", 400), ("Something went wrong.", 502),
+            ("Đã xảy ra lỗi.", 502), ("Video generation failed", 502), ("Tạo không thành công", 502),
+            ("I can't send emails or handle general tasks.", 400), ("Xin lỗi, tôi không thể làm việc này.", 400),
+            ("Xin lỗi, bạn muốn gì?", 502), ("This costs 3 credits.", 502)):
+        assert classify("declined", reply, "m") == (status, "m: " + reply), reply
+    for code, status in (("not_signed_in", 503), ("no_access", 503), ("no_profile", 503),
+                         ("timeout", 504), ("error", 502)):
+        assert classify(code, "policy", "m")[0] == status, code
+    assert classify("timeout", "still working", "m")[1] == "m | last Flow reply: still working"
+
+    def tried(codes, profile=None):
+        seen = []
+
+        def stub(*args):
+            seen.append(args[-1])
+            code = codes[len(seen) - 1]
+            if code == "crash":
+                raise RuntimeError("ego-browser timed out")
+            return (200, {}, code) if code == "ok" else (502, {"error": "e"}, code)
+
+        status, body = run_job("x", "1:1", 60, "image", None, None, profile, attempt=stub)
+        assert body["profile"] == seen[-1] and (status == 200 or body["error"].startswith(f"profile {seen[-1]}: "))
+        return seen
+
+    PROFILES[:] = ["a", "b", "c"]
+    live[:] = [{"id": n, "name": n, "isDefault": False} for n in PROFILES]
+    for code in SWITCH:
+        assert tried([code, "ok"]) == ["a", "b"], code
+        assert tried([code], "b") == ["b"], code
+    assert tried(["no_access", "no_profile", "no_credits"]) == ["a", "b", "c"]
+    for code in ("ok", "declined", "failed", "timeout", "error", "crash"):
+        assert tried([code]) == ["a"], code
+    # Only an unapproved, finished turn counts as "no credits".
+    real, script_result = run_ego, {}
+
+    def fake_ego(script, workdir, timeout):
+        if "const OUT" in script:
+            Path(workdir, "media.bin.json").write_text(json.dumps(script_result), encoding="utf-8")
+        return ""
+
+    globals()["run_ego"] = fake_ego
+    try:
+        for code, approved, outcome in (("declined", False, "no_credits"), ("failed", True, "failed"),
+                                        ("timeout", False, "timeout"), ("declined", True, "declined")):
+            script_result = {"error": "m", "code": code, "approved": approved, "reply": "not enough credits"}
+            assert generate("x", "1:1", 30, "video", 5, "720p", "a")[2] == outcome, (code, approved)
+    finally:
+        globals()["run_ego"] = real
+    print("selftest OK")
+
+
+def main() -> None:
+    if "--selftest" in sys.argv:
+        return selftest()
+    Handler.token = load_env("FLOW_BRIDGE_TOKEN")
+    if not Handler.token:
+        sys.exit("FLOW_BRIDGE_TOKEN is empty: set it in the environment or in .env")
+    # Windows SO_REUSEADDR would let a second bridge listen on the same port.
+    ThreadingHTTPServer.allow_reuse_address = os.name != "nt"
+    print(f"flow bridge listening on http://{HOST}:{PORT}")
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

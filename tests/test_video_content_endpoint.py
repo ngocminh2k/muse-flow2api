@@ -1,9 +1,9 @@
 """Offline regression for the OpenAI-compatible video content endpoint.
 
-New API / One API 这类网关在拿不到上游直链时，会退回到
-`GET /v1/videos/{task_id}/content`；如果上游没有这个路由，网关只能把结果地址
-写回它自己的 /content，取片时判定为代理回环并返回 410。这里离线校验该路由的
-取片与错误分支——不启动浏览器、不需要 httpx。
+Gateways such as New API / One API, when they get no upstream direct link, fall back to
+`GET /v1/videos/{task_id}/content`; if the upstream lacks this route the gateway can only write the result URL
+back into its own /content, which is detected as a proxy loop on fetch and returns 410. This checks the route's
+fetch and error branches offline: no browser and no httpx needed.
 """
 import ast
 import os

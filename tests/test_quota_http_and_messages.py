@@ -78,8 +78,8 @@ with tempfile.TemporaryDirectory() as home:
     # 4. Cooldown reason summarization & widget tag stripping (clean English, zero CJK)
     acc = app.store.add_account({"hatch_sess": "s1"}, "acc-1")
     noisy = (
-        "账号视频/媒体额度已耗尽: 这次生成失败，没有产出视频文件：近 7 天的视频生成额度已达上限。"
-        "我没有改动规格或绕过限制重试 [[hatch_widget:foo_bar]]"
+        "\u8d26\u53f7\u89c6\u9891/\u5a92\u4f53\u989d\u5ea6\u5df2\u8017\u5c3d: \u8fd9\u6b21\u751f\u6210\u5931\u8d25\uff0c\u6ca1\u6709\u4ea7\u51fa\u89c6\u9891\u6587\u4ef6\uff1a\u8fd1 7 \u5929\u7684\u89c6\u9891\u751f\u6210\u989d\u5ea6\u5df2\u8fbe\u4e0a\u9650\u3002"
+        "\u6211\u6ca1\u6709\u6539\u52a8\u89c4\u683c\u6216\u7ed5\u8fc7\u9650\u5236\u91cd\u8bd5 [[hatch_widget:foo_bar]]"
     )
     app.store.mark_video_cooldown(acc["id"], noisy, mode="quota")
     saved = app.store.get_account(acc["id"])

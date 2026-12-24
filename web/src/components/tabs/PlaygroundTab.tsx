@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ChevronDown,
   ChevronRight,
@@ -47,6 +47,7 @@ interface PlaygroundTabProps {
 }
 
 type StudioMode = "video" | "image"
+type Engine = "muse" | "flow"
 type VideoMode = "auto" | "edit" | "extend"
 type RefKind = "image" | "video" | "audio" | "document"
 type ResponseFormat = "url" | "b64_json"
@@ -67,6 +68,7 @@ interface StageItem {
   elapsedSec?: string
   bytes?: number
   error?: string
+  profile?: string
   request?: Record<string, unknown>
   raw?: unknown
   prompt?: string
@@ -77,7 +79,8 @@ interface PollResponse {
   status?: string
   error?: string
   url?: string
-  data?: Array<{ url?: string; b64_json?: string; bytes?: number }>
+  profile?: string
+  data?: Array<{ url?: string; b64_json?: string; bytes?: number; profile?: string }>
   result?: { url?: string; bytes?: number }
 }
 
@@ -109,6 +112,10 @@ const DURATION_PRESETS = [5, 10, 15, 30] as const
 const VIDEO_MODELS = ["muse-video-2.0", "muse-video"] as const
 const IMAGE_MODELS = ["muse-image-2.0", "muse-image"] as const
 const VIDEO_RESOLUTIONS = ["auto", "720p", "1080p"] as const
+// flow-video limits mirror app._flow_video_options
+const FLOW_RATIOS = VIDEO_RATIOS.slice(0, 2) // 16:9, 9:16
+const FLOW_DURATION_PRESETS = [3, 5, 8, 10] as const
+const FLOW_RESOLUTIONS = ["360p", "720p"] as const
 
 function detectRefKindFromMimeOrName(mime: string, name: string): RefKind | null {
   const m = (mime || "").toLowerCase()
@@ -246,6 +253,27 @@ export function PlaygroundTab({
   const [responseFormat, setResponseFormat] = useState<ResponseFormat>("url")
   const [timeoutSec, setTimeoutSec] = useState("")
   const [extraText, setExtraText] = useState("")
+  const [engine, setEngine] = useState<Engine>("muse")
+  // flow-video keeps its own options so the Muse values stay untouched.
+  const [flow, setFlow] = useState({ ratio: "16:9", duration: "5", resolution: "360p" })
+  const isFlow = engine === "flow"
+  const isFlowVideo = isFlow && mode === "video"
+  const curRatio = isFlowVideo ? flow.ratio : ratio
+  const curDuration = isFlowVideo ? flow.duration : duration
+  const curResolution = isFlowVideo ? flow.resolution : resolution
+  const [flowProfile, setFlowProfile] = useState("auto")
+  const [flowProfiles, setFlowProfiles] = useState<string[]>([])
+  const [minDur, maxDur] = isFlowVideo ? [3, 10] : [4, 30]
+
+  const pickRatio = (v: string) => (isFlowVideo ? setFlow((f) => ({ ...f, ratio: v })) : setRatio(v))
+  const pickDuration = (v: string) => (isFlowVideo ? setFlow((f) => ({ ...f, duration: v })) : setDuration(v))
+  const pickResolution = (v: string) => (isFlowVideo ? setFlow((f) => ({ ...f, resolution: v })) : setResolution(v))
+  const pickEngine = (v: Engine) => {
+    if (v === "flow") {
+      setFlow({ ratio: ratio === "9:16" ? "9:16" : "16:9", duration: "5", resolution: "360p" })
+    }
+    setEngine(v)
+  }
 
   const [busy, setBusy] = useState(false)
   const [startedAt, setStartedAt] = useState<number | null>(null)
@@ -263,6 +291,30 @@ export function PlaygroundTab({
       mountedRef.current = false
     }
   }, [])
+
+  const [flowError, setFlowError] = useState("")
+
+  // Asked again on open, on window focus and when the dropdown opens: the list is live.
+  const loadFlowProfiles = useCallback(() => {
+    api<{ data?: Array<{ id: string; profiles?: string[]; profiles_error?: string }> }>("/v1/models")
+      .then((res) => {
+        const flow = res.data?.find((m) => m.id === "flow-video")
+        const names = flow?.profiles ?? []
+        setFlowProfiles(names)
+        setFlowError(flow?.profiles_error ?? "")
+        setFlowProfile((v) => (v === "auto" || names.includes(v) ? v : "auto"))
+      })
+      .catch((err) => {
+        setFlowProfiles([])
+        setFlowError(err instanceof Error ? err.message : "Error")
+      })
+  }, [api])
+
+  useEffect(() => {
+    loadFlowProfiles()
+    window.addEventListener("focus", loadFlowProfiles)
+    return () => window.removeEventListener("focus", loadFlowProfiles)
+  }, [loadFlowProfiles])
 
   // Compute per-kind indices (@Image1, @Video1, @Audio1) matching backend _reference_legend order.
   const taggedRefs = useMemo(() => {
@@ -295,16 +347,16 @@ export function PlaygroundTab({
   const activeAdvCount = useMemo(() => {
     let n = 0
     if (mode === "video") {
-      if (videoModel !== "muse-video-2.0") n += 1
-      if (resolution !== "auto") n += 1
+      if (!isFlow && videoModel !== "muse-video-2.0") n += 1
+      if (!isFlow && resolution !== "auto") n += 1
     } else {
-      if (imageModel !== "muse-image-2.0") n += 1
+      if (!isFlow && imageModel !== "muse-image-2.0") n += 1
       if (responseFormat !== "url") n += 1
     }
     if (timeoutSec.trim()) n += 1
-    if (extraText.trim()) n += 1
+    if (!isFlow && extraText.trim()) n += 1
     return n
-  }, [mode, videoModel, imageModel, resolution, responseFormat, timeoutSec, extraText])
+  }, [mode, videoModel, imageModel, isFlow, resolution, responseFormat, timeoutSec, extraText])
 
   const switchMode = (next: StudioMode) => {
     setMode(next)
@@ -436,6 +488,8 @@ export function PlaygroundTab({
         },
       ])
       setMode(targetMode)
+      // Flow takes no reference media, so using one as a ref goes back to Muse.
+      setEngine("muse")
       if (targetMode === "video" && nextVideoMode) {
         setVideoMode(nextVideoMode)
       }
@@ -477,15 +531,16 @@ export function PlaygroundTab({
 
     const t0 = Date.now()
     const runMode = mode
-    const imagesPayload = refs.filter((r) => r.kind === "image").map((r) => ({ url: r.url }))
-    const videosPayload = refs.filter((r) => r.kind === "video").map((r) => ({ url: r.url }))
-    const audiosPayload = refs.filter((r) => r.kind === "audio").map((r) => ({ url: r.url }))
-    const filesPayload = refs.filter((r) => r.kind === "document").map((r) => ({ url: r.url }))
+    const sentRefs = isFlow ? [] : refs
+    const imagesPayload = sentRefs.filter((r) => r.kind === "image").map((r) => ({ url: r.url }))
+    const videosPayload = sentRefs.filter((r) => r.kind === "video").map((r) => ({ url: r.url }))
+    const audiosPayload = sentRefs.filter((r) => r.kind === "audio").map((r) => ({ url: r.url }))
+    const filesPayload = sentRefs.filter((r) => r.kind === "document").map((r) => ({ url: r.url }))
 
     const parsedTimeout = timeoutSec.trim()
       ? Math.max(10, Math.min(600, Math.round(Number(timeoutSec))))
       : null
-    const cleanExtra = extraText.trim()
+    const cleanExtra = isFlow ? "" : extraText.trim()
 
     setBusy(true)
     setStartedAt(t0)
@@ -498,7 +553,7 @@ export function PlaygroundTab({
       let finalRes: PollResponse | null
       if (runMode === "image") {
         requestBody = {
-          model: imageModel,
+          model: isFlow ? "flow-image" : imageModel,
           prompt: cleanPrompt,
           size: ratio,
           response_format: responseFormat,
@@ -509,27 +564,34 @@ export function PlaygroundTab({
         if (filesPayload.length) requestBody.files = filesPayload
         if (parsedTimeout && !Number.isNaN(parsedTimeout)) requestBody.timeout = parsedTimeout
         if (cleanExtra) requestBody.extra = cleanExtra
+        if (isFlow && flowProfile !== "auto") requestBody.profile = flowProfile
 
-        const created = await api<PollResponse>("/v1/images/tasks", { method: "POST", body: requestBody })
-        if (!created.id) throw new Error("Missing image task ID")
-        finalRes = await pollTask(
-          api,
-          `/v1/images/tasks/${encodeURIComponent(created.id)}`,
-          3000,
-          created,
-          () => mountedRef.current,
-          setPhase
-        )
+        if (isFlow) {
+          // The task queue refuses flow-image; only the synchronous endpoint serves it.
+          finalRes = await api<PollResponse>("/v1/images/generations", { method: "POST", body: requestBody })
+        } else {
+          const created = await api<PollResponse>("/v1/images/tasks", { method: "POST", body: requestBody })
+          if (!created.id) throw new Error("Missing image task ID")
+          finalRes = await pollTask(
+            api,
+            `/v1/images/tasks/${encodeURIComponent(created.id)}`,
+            3000,
+            created,
+            () => mountedRef.current,
+            setPhase
+          )
+        }
       } else {
-        const parsedDur = Math.max(4, Math.min(30, Math.round(Number(duration) || 5)))
+        const parsedDur = Math.max(minDur, Math.min(maxDur, Math.round(Number(curDuration) || 5)))
         requestBody = {
-          model: videoModel,
+          model: isFlow ? "flow-video" : videoModel,
           prompt: cleanPrompt,
           duration: parsedDur,
-          size: ratio,
+          size: curRatio,
         }
-        if (videoMode !== "auto") requestBody.video_mode = videoMode
-        if (resolution !== "auto") requestBody.resolution = resolution
+        if (!isFlow && videoMode !== "auto") requestBody.video_mode = videoMode
+        if (curResolution !== "auto") requestBody.resolution = curResolution
+        if (isFlow && flowProfile !== "auto") requestBody.profile = flowProfile
         if (imagesPayload.length) requestBody.images = imagesPayload
         if (videosPayload.length) requestBody.videos = videosPayload
         if (audiosPayload.length) requestBody.audios = audiosPayload
@@ -564,6 +626,7 @@ export function PlaygroundTab({
         elapsedSec: ((Date.now() - t0) / 1000).toFixed(1),
         request: requestBody,
         raw: finalRes,
+        profile: finalRes.profile ?? imgItem?.profile,
         prompt: cleanPrompt,
       })
       void onMediaCreated()
@@ -582,9 +645,9 @@ export function PlaygroundTab({
     }
   }
 
-  const ratios = mode === "video" ? VIDEO_RATIOS : IMAGE_RATIOS
+  const ratios = isFlowVideo ? FLOW_RATIOS : mode === "video" ? VIDEO_RATIOS : IMAGE_RATIOS
   const recentItems = media.slice(0, 8)
-  const durationNum = Math.max(4, Math.min(30, Math.round(Number(duration) || 5)))
+  const durationNum = Math.max(minDur, Math.min(maxDur, Math.round(Number(curDuration) || 5)))
 
   return (
     <div className="space-y-4" data-testid="studio-workspace">
@@ -610,11 +673,24 @@ export function PlaygroundTab({
                 </TabsList>
               </Tabs>
 
+              <Tabs value={engine} onValueChange={(v) => pickEngine(v as Engine)} className="w-full">
+                <TabsList className="grid h-9 w-full grid-cols-2">
+                  <TabsTrigger value="muse" className="gap-1.5" data-testid="studio-engine-muse">
+                    <Sparkles className="size-3.5" />
+                    <span>Muse</span>
+                  </TabsTrigger>
+                  <TabsTrigger value="flow" className="gap-1.5" data-testid="studio-engine-flow">
+                    <Wand2 className="size-3.5" />
+                    <span>Google Flow</span>
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
+
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <Label htmlFor="studio-prompt">{tr("label_prompt")}</Label>
                   <span className="font-mono text-[10px] text-muted-foreground">
-                    {mode === "video" ? "POST /v1/videos" : "POST /v1/images/tasks"}
+                    {mode === "video" ? "POST /v1/videos" : isFlow ? "POST /v1/images/generations" : "POST /v1/images/tasks"}
                   </span>
                 </div>
                 <Textarea
@@ -636,12 +712,12 @@ export function PlaygroundTab({
                 <Label>{tr("label_ratio")}</Label>
                 <div className={cn("grid gap-1.5", mode === "video" ? "grid-cols-3" : "grid-cols-5")}>
                   {ratios.map((item) => {
-                    const active = ratio === item.val
+                    const active = curRatio === item.val
                     return (
                       <button
                         key={item.val}
                         type="button"
-                        onClick={() => setRatio(item.val)}
+                        onClick={() => pickRatio(item.val)}
                         className={cn(
                           "flex flex-col items-center justify-center gap-1 rounded-lg border px-2 py-2 text-[11px] transition-colors cursor-pointer",
                           active
@@ -663,17 +739,17 @@ export function PlaygroundTab({
                     <div className="flex items-center justify-between">
                       <Label htmlFor="studio-dur">{tr("label_duration")}</Label>
                       <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                        {tr("studio_dur_range", { s: durationNum })}
+                        {isFlowVideo ? `${durationNum}s (3-10s)` : tr("studio_dur_range", { s: durationNum })}
                       </span>
                     </div>
                     <div className="grid grid-cols-[repeat(4,minmax(0,1fr))_72px] gap-1.5">
-                      {DURATION_PRESETS.map((sec) => {
+                      {(isFlowVideo ? FLOW_DURATION_PRESETS : DURATION_PRESETS).map((sec) => {
                         const active = durationNum === sec
                         return (
                           <button
                             key={sec}
                             type="button"
-                            onClick={() => setDuration(String(sec))}
+                            onClick={() => pickDuration(String(sec))}
                             className={cn(
                               "h-8 rounded-lg border font-mono text-xs tabular-nums transition-colors cursor-pointer",
                               active
@@ -688,218 +764,268 @@ export function PlaygroundTab({
                       <Input
                         id="studio-dur"
                         type="number"
-                        min={4}
-                        max={30}
-                        value={duration}
-                        onChange={(e) => setDuration(e.target.value)}
+                        min={minDur}
+                        max={maxDur}
+                        value={curDuration}
+                        onChange={(e) => pickDuration(e.target.value)}
                         className="h-8 px-2 text-center font-mono text-xs tabular-nums"
                       />
                     </div>
                   </div>
 
-                  <div className="space-y-1.5">
-                    <Label>{tr("label_video_mode")}</Label>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {(
-                        [
-                          { val: "auto" as const, label: tr("studio_mode_auto") },
-                          { val: "edit" as const, label: tr("studio_mode_edit") },
-                          { val: "extend" as const, label: tr("studio_mode_extend") },
-                        ]
-                      ).map((m) => (
-                        <button
-                          key={m.val}
-                          type="button"
-                          data-testid={`studio-vmode-${m.val}`}
-                          onClick={() => setVideoMode(m.val)}
-                          className={cn(
-                            "h-8 rounded-lg border text-xs transition-colors cursor-pointer",
-                            videoMode === m.val
-                              ? "border-foreground/70 bg-accent text-foreground font-medium"
-                              : "border-border text-muted-foreground hover:bg-accent/50 hover:text-foreground"
-                          )}
-                        >
-                          {m.label}
-                        </button>
-                      ))}
+                  {!isFlow && (
+                    <div className="space-y-1.5">
+                      <Label>{tr("label_video_mode")}</Label>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { val: "auto" as const, label: tr("studio_mode_auto") },
+                            { val: "edit" as const, label: tr("studio_mode_edit") },
+                            { val: "extend" as const, label: tr("studio_mode_extend") },
+                          ]
+                        ).map((m) => (
+                          <button
+                            key={m.val}
+                            type="button"
+                            data-testid={`studio-vmode-${m.val}`}
+                            onClick={() => setVideoMode(m.val)}
+                            className={cn(
+                              "h-8 rounded-lg border text-xs transition-colors cursor-pointer",
+                              videoMode === m.val
+                                ? "border-foreground/70 bg-accent text-foreground font-medium"
+                                : "border-border text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+                            )}
+                          >
+                            {m.label}
+                          </button>
+                        ))}
+                      </div>
+                      {videoMode !== "auto" && !hasRefVideo && (
+                        <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                          {tr("studio_mode_need_video")}
+                        </p>
+                      )}
                     </div>
-                    {videoMode !== "auto" && !hasRefVideo && (
-                      <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                        {tr("studio_mode_need_video")}
-                      </p>
-                    )}
+                  )}
+                </div>
+              )}
+
+              {isFlow && (
+                <div className={cn("grid gap-2", isFlowVideo && "grid-cols-2")} data-testid="studio-flow-options">
+                  {isFlowVideo && (
+                    <div className="space-y-1.5">
+                      <Label>{tr("studio_label_resolution")}</Label>
+                      <Select value={curResolution} onValueChange={pickResolution}>
+                        <SelectTrigger size="sm" className="h-8 w-full text-xs font-mono">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {FLOW_RESOLUTIONS.map((r) => (
+                            <SelectItem key={r} value={r} className="font-mono text-xs">
+                              {r}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
+                  <div className="space-y-1.5">
+                    <Label>{tr("studio_label_profile")}</Label>
+                    <Select
+                      value={flowProfile}
+                      onValueChange={setFlowProfile}
+                      onOpenChange={(open) => open && loadFlowProfiles()}
+                    >
+                      <SelectTrigger size="sm" className="h-8 w-full text-xs font-mono">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {["auto", ...flowProfiles].map((p) => (
+                          <SelectItem key={p} value={p} className="font-mono text-xs">
+                            {p === "auto" ? tr("studio_mode_auto") : p}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
                   </div>
+                  {flowError && (
+                    <p className="col-span-full text-[11px] text-destructive">
+                      {tr("flow_accounts_unavailable")}: {flowError}
+                    </p>
+                  )}
                 </div>
               )}
 
               {/* Multimodal Reference Media Dropzone (Image, Video, Audio, PDF + Remote URL) */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <Label>{tr("label_refs")}</Label>
-                    {refs.length > 0 && (
-                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                        {`${refs.length}/${MAX_REFS}`}
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      data-testid="studio-add-url-toggle"
-                      onClick={() => setUrlOpen((v) => !v)}
-                      className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
-                    >
-                      <Link2 className="size-3" />
-                      {tr("studio_add_url")}
-                    </button>
-                    {refs.length > 0 && (
+              {!isFlow && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Label>{tr("label_refs")}</Label>
+                      {refs.length > 0 && (
+                        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                          {`${refs.length}/${MAX_REFS}`}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => setRefs([])}
+                        data-testid="studio-add-url-toggle"
+                        onClick={() => setUrlOpen((v) => !v)}
                         className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
                       >
-                        <Trash2 className="size-3" />
-                        {tr("studio_clear_refs")}
+                        <Link2 className="size-3" />
+                        {tr("studio_add_url")}
                       </button>
-                    )}
-                  </div>
-                </div>
-
-                {urlOpen && (
-                  <div className="flex items-center gap-1.5" data-testid="studio-url-bar">
-                    <Select value={urlKind} onValueChange={(v) => setUrlKind(v as RefKind)}>
-                      <SelectTrigger size="sm" className="h-8 w-[88px] shrink-0 text-xs">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="image">{tr("studio_ref_kind_image")}</SelectItem>
-                        <SelectItem value="video">{tr("studio_ref_kind_video")}</SelectItem>
-                        <SelectItem value="audio">{tr("studio_ref_kind_audio")}</SelectItem>
-                        <SelectItem value="document">{tr("studio_ref_kind_doc")}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                    <Input
-                      value={urlInput}
-                      onChange={(e) => setUrlInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault()
-                          handleAddRemoteUrl()
-                        }
-                      }}
-                      placeholder={tr("studio_url_placeholder")}
-                      className="h-8 text-xs font-mono"
-                      data-testid="studio-url-input"
-                    />
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      onClick={handleAddRemoteUrl}
-                      data-testid="studio-url-add-btn"
-                    >
-                      <Plus className="size-3" />
-                      {tr("studio_url_add_btn")}
-                    </Button>
-                  </div>
-                )}
-
-                <div
-                  onClick={() => fileInputRef.current?.click()}
-                  onDragOver={(e) => {
-                    e.preventDefault()
-                    setDragActive(true)
-                  }}
-                  onDragLeave={() => setDragActive(false)}
-                  onDrop={(e) => {
-                    e.preventDefault()
-                    setDragActive(false)
-                    readFiles(e.dataTransfer.files)
-                  }}
-                  className={cn(
-                    "flex items-center gap-2.5 rounded-lg border border-dashed p-2.5 transition-colors cursor-pointer",
-                    dragActive
-                      ? "border-foreground bg-accent"
-                      : "border-border hover:border-foreground/40 hover:bg-muted/40"
-                  )}
-                >
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept={REF_ACCEPT}
-                    multiple
-                    className="hidden"
-                    data-testid="studio-ref-file-input"
-                    onChange={(e) => {
-                      readFiles(e.target.files)
-                      e.target.value = ""
-                    }}
-                  />
-                  <div className="flex size-8 shrink-0 items-center justify-center rounded-md border bg-background">
-                    <Upload className="size-3.5 text-muted-foreground" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium leading-tight">{tr("studio_drop_title")}</div>
-                    <div className="text-[11px] text-muted-foreground leading-snug">
-                      {tr("studio_drop_sub", { n: MAX_REFS })}
+                      {refs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setRefs([])}
+                          className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                        >
+                          <Trash2 className="size-3" />
+                          {tr("studio_clear_refs")}
+                        </button>
+                      )}
                     </div>
                   </div>
-                </div>
 
-                {taggedRefs.length > 0 && (
-                  <div className="flex flex-wrap gap-2 pt-0.5" data-testid="studio-ref-list">
-                    {taggedRefs.map(({ item, fullTag, shortTag }) => (
-                      <div
-                        key={item.id}
-                        title={item.name}
-                        className="group relative flex size-14 items-center justify-center overflow-hidden rounded-md border bg-muted/60"
+                  {urlOpen && (
+                    <div className="flex items-center gap-1.5" data-testid="studio-url-bar">
+                      <Select value={urlKind} onValueChange={(v) => setUrlKind(v as RefKind)}>
+                        <SelectTrigger size="sm" className="h-8 w-[88px] shrink-0 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="image">{tr("studio_ref_kind_image")}</SelectItem>
+                          <SelectItem value="video">{tr("studio_ref_kind_video")}</SelectItem>
+                          <SelectItem value="audio">{tr("studio_ref_kind_audio")}</SelectItem>
+                          <SelectItem value="document">{tr("studio_ref_kind_doc")}</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <Input
+                        value={urlInput}
+                        onChange={(e) => setUrlInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault()
+                            handleAddRemoteUrl()
+                          }
+                        }}
+                        placeholder={tr("studio_url_placeholder")}
+                        className="h-8 text-xs font-mono"
+                        data-testid="studio-url-input"
+                      />
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={handleAddRemoteUrl}
+                        data-testid="studio-url-add-btn"
                       >
-                        {item.kind === "image" && item.previewUrl ? (
-                          <img src={item.previewUrl} alt={item.name} className="size-full object-cover" />
-                        ) : item.kind === "video" && item.previewUrl ? (
-                          <>
-                            <img src={item.previewUrl} alt={item.name} className="size-full object-cover opacity-80" />
-                            <Video className="absolute size-4 text-white drop-shadow" />
-                          </>
-                        ) : item.kind === "video" ? (
-                          <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
-                            <Video className="size-4" />
-                            <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
-                          </div>
-                        ) : item.kind === "audio" ? (
-                          <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
-                            <Music className="size-4" />
-                            <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
-                          </div>
-                        ) : (
-                          <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
-                            <FileText className="size-4" />
-                            <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
-                          </div>
-                        )}
-                        <button
-                          type="button"
-                          disabled={!fullTag}
-                          onClick={() => insertTag(fullTag)}
-                          title={fullTag || item.name}
-                          className="absolute bottom-0.5 left-0.5 rounded bg-black/80 px-1 py-0.2 font-mono text-[9px] text-zinc-100 hover:bg-primary hover:text-primary-foreground cursor-pointer disabled:cursor-default"
-                        >
-                          {shortTag}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setRefs((prev) => prev.filter((x) => x.id !== item.id))}
-                          aria-label={tr("btn_delete")}
-                          className="absolute top-0.5 right-0.5 flex size-4 items-center justify-center rounded-full bg-black/80 text-white hover:bg-destructive cursor-pointer"
-                        >
-                          <X className="size-2.5" />
-                        </button>
+                        <Plus className="size-3" />
+                        {tr("studio_url_add_btn")}
+                      </Button>
+                    </div>
+                  )}
+
+                  <div
+                    onClick={() => fileInputRef.current?.click()}
+                    onDragOver={(e) => {
+                      e.preventDefault()
+                      setDragActive(true)
+                    }}
+                    onDragLeave={() => setDragActive(false)}
+                    onDrop={(e) => {
+                      e.preventDefault()
+                      setDragActive(false)
+                      readFiles(e.dataTransfer.files)
+                    }}
+                    className={cn(
+                      "flex items-center gap-2.5 rounded-lg border border-dashed p-2.5 transition-colors cursor-pointer",
+                      dragActive
+                        ? "border-foreground bg-accent"
+                        : "border-border hover:border-foreground/40 hover:bg-muted/40"
+                    )}
+                  >
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept={REF_ACCEPT}
+                      multiple
+                      className="hidden"
+                      data-testid="studio-ref-file-input"
+                      onChange={(e) => {
+                        readFiles(e.target.files)
+                        e.target.value = ""
+                      }}
+                    />
+                    <div className="flex size-8 shrink-0 items-center justify-center rounded-md border bg-background">
+                      <Upload className="size-3.5 text-muted-foreground" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium leading-tight">{tr("studio_drop_title")}</div>
+                      <div className="text-[11px] text-muted-foreground leading-snug">
+                        {tr("studio_drop_sub", { n: MAX_REFS })}
                       </div>
-                    ))}
+                    </div>
                   </div>
-                )}
-              </div>
+
+                  {taggedRefs.length > 0 && (
+                    <div className="flex flex-wrap gap-2 pt-0.5" data-testid="studio-ref-list">
+                      {taggedRefs.map(({ item, fullTag, shortTag }) => (
+                        <div
+                          key={item.id}
+                          title={item.name}
+                          className="group relative flex size-14 items-center justify-center overflow-hidden rounded-md border bg-muted/60"
+                        >
+                          {item.kind === "image" && item.previewUrl ? (
+                            <img src={item.previewUrl} alt={item.name} className="size-full object-cover" />
+                          ) : item.kind === "video" && item.previewUrl ? (
+                            <>
+                              <img src={item.previewUrl} alt={item.name} className="size-full object-cover opacity-80" />
+                              <Video className="absolute size-4 text-white drop-shadow" />
+                            </>
+                          ) : item.kind === "video" ? (
+                            <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
+                              <Video className="size-4" />
+                              <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
+                            </div>
+                          ) : item.kind === "audio" ? (
+                            <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
+                              <Music className="size-4" />
+                              <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
+                            </div>
+                          ) : (
+                            <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
+                              <FileText className="size-4" />
+                              <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            disabled={!fullTag}
+                            onClick={() => insertTag(fullTag)}
+                            title={fullTag || item.name}
+                            className="absolute bottom-0.5 left-0.5 rounded bg-black/80 px-1 py-0.2 font-mono text-[9px] text-zinc-100 hover:bg-primary hover:text-primary-foreground cursor-pointer disabled:cursor-default"
+                          >
+                            {shortTag}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRefs((prev) => prev.filter((x) => x.id !== item.id))}
+                            aria-label={tr("btn_delete")}
+                            className="absolute top-0.5 right-0.5 flex size-4 items-center justify-center rounded-full bg-black/80 text-white hover:bg-destructive cursor-pointer"
+                          >
+                            <X className="size-2.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Advanced API Options (Model, Resolution, Response Format, Timeout, Extra) */}
               <div className="rounded-lg border bg-muted/20">
@@ -923,76 +1049,80 @@ export function PlaygroundTab({
 
                 {advOpen && (
                   <div className="space-y-3 border-t px-3 py-3" data-testid="studio-advanced-panel">
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="space-y-1">
-                        <Label className="text-[11px]">{tr("studio_label_model")}</Label>
+                    {!(isFlow && mode === "video") && (
+                      <div className="grid grid-cols-2 gap-2">
+                        {!isFlow && (
+                          <div className="space-y-1">
+                            <Label className="text-[11px]">{tr("studio_label_model")}</Label>
+                            {mode === "video" ? (
+                              <Select value={videoModel} onValueChange={setVideoModel}>
+                                <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {VIDEO_MODELS.map((m) => (
+                                    <SelectItem key={m} value={m} className="font-mono text-xs">
+                                      {m}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            ) : (
+                              <Select value={imageModel} onValueChange={setImageModel}>
+                                <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {IMAGE_MODELS.map((m) => (
+                                    <SelectItem key={m} value={m} className="font-mono text-xs">
+                                      {m}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            )}
+                          </div>
+                        )}
+
                         {mode === "video" ? (
-                          <Select value={videoModel} onValueChange={setVideoModel}>
-                            <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {VIDEO_MODELS.map((m) => (
-                                <SelectItem key={m} value={m} className="font-mono text-xs">
-                                  {m}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
+                          <div className="space-y-1">
+                            <Label className="text-[11px]">{tr("studio_label_resolution")}</Label>
+                            <Select value={resolution} onValueChange={setResolution}>
+                              <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {VIDEO_RESOLUTIONS.map((r) => (
+                                  <SelectItem key={r} value={r} className="font-mono text-xs">
+                                    {r === "auto" ? tr("studio_res_auto") : r}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
                         ) : (
-                          <Select value={imageModel} onValueChange={setImageModel}>
-                            <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {IMAGE_MODELS.map((m) => (
-                                <SelectItem key={m} value={m} className="font-mono text-xs">
-                                  {m}
+                          <div className="space-y-1">
+                            <Label className="text-[11px]">{tr("studio_label_response_format")}</Label>
+                            <Select
+                              value={responseFormat}
+                              onValueChange={(v) => setResponseFormat(v as ResponseFormat)}
+                            >
+                              <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="url" className="font-mono text-xs">
+                                  url
                                 </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
+                                <SelectItem value="b64_json" className="font-mono text-xs">
+                                  b64_json
+                                </SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
                         )}
                       </div>
-
-                      {mode === "video" ? (
-                        <div className="space-y-1">
-                          <Label className="text-[11px]">{tr("studio_label_resolution")}</Label>
-                          <Select value={resolution} onValueChange={setResolution}>
-                            <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {VIDEO_RESOLUTIONS.map((r) => (
-                                <SelectItem key={r} value={r} className="font-mono text-xs">
-                                  {r === "auto" ? tr("studio_res_auto") : r}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                        </div>
-                      ) : (
-                        <div className="space-y-1">
-                          <Label className="text-[11px]">{tr("studio_label_response_format")}</Label>
-                          <Select
-                            value={responseFormat}
-                            onValueChange={(v) => setResponseFormat(v as ResponseFormat)}
-                          >
-                            <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="url" className="font-mono text-xs">
-                                url
-                              </SelectItem>
-                              <SelectItem value="b64_json" className="font-mono text-xs">
-                                b64_json
-                              </SelectItem>
-                            </SelectContent>
-                          </Select>
-                        </div>
-                      )}
-                    </div>
+                    )}
 
                     <div className="space-y-1">
                       <Label htmlFor="studio-timeout" className="text-[11px]">
@@ -1010,18 +1140,20 @@ export function PlaygroundTab({
                       />
                     </div>
 
-                    <div className="space-y-1">
-                      <Label htmlFor="studio-extra" className="text-[11px]">
-                        {tr("studio_label_extra")}
-                      </Label>
-                      <Input
-                        id="studio-extra"
-                        value={extraText}
-                        onChange={(e) => setExtraText(e.target.value)}
-                        placeholder={tr("studio_extra_placeholder")}
-                        className="h-8 text-xs bg-background"
-                      />
-                    </div>
+                    {!isFlow && (
+                      <div className="space-y-1">
+                        <Label htmlFor="studio-extra" className="text-[11px]">
+                          {tr("studio_label_extra")}
+                        </Label>
+                        <Input
+                          id="studio-extra"
+                          value={extraText}
+                          onChange={(e) => setExtraText(e.target.value)}
+                          placeholder={tr("studio_extra_placeholder")}
+                          className="h-8 text-xs bg-background"
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1046,7 +1178,7 @@ export function PlaygroundTab({
                   </span>
                 </span>
                 <span className="rounded bg-background/15 px-2 py-0.5 font-mono text-[11px] tabular-nums">
-                  {mode === "video" ? `${ratio}, ${durationNum}s` : ratio}
+                  {mode === "video" ? `${curRatio}, ${durationNum}s` : ratio}
                 </span>
               </Button>
             </form>
@@ -1079,7 +1211,7 @@ export function PlaygroundTab({
               </Badge>
               {stage?.ok && stage.elapsedSec && (
                 <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                  {`${stage.elapsedSec}s${stage.bytes ? `, ${fmtBytes(stage.bytes)}` : ""}`}
+                  {`${stage.elapsedSec}s${stage.bytes ? `, ${fmtBytes(stage.bytes)}` : ""}${stage.profile ? `, ${stage.profile}` : ""}`}
                 </span>
               )}
             </div>
