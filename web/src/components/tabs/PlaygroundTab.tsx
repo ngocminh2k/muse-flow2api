@@ -51,6 +51,8 @@ type Engine = "muse" | "flow"
 type VideoMode = "auto" | "edit" | "extend"
 type RefKind = "image" | "video" | "audio" | "document"
 type ResponseFormat = "url" | "b64_json"
+type OutputFormat = "auto" | "png" | "jpeg" | "webp"
+type ImageBackground = "auto" | "transparent" | "opaque"
 
 interface RefItem {
   id: string
@@ -255,6 +257,8 @@ export function PlaygroundTab({
   const [imageModel, setImageModel] = useState<string>("muse-image-2.0")
   const [resolution, setResolution] = useState<string>("auto")
   const [responseFormat, setResponseFormat] = useState<ResponseFormat>("url")
+  const [outputFormat, setOutputFormat] = useState<OutputFormat>("auto")
+  const [imageBg, setImageBg] = useState<ImageBackground>("auto")
   const [timeoutSec, setTimeoutSec] = useState("")
   const [extraText, setExtraText] = useState("")
   const [engine, setEngine] = useState<Engine>("muse")
@@ -365,11 +369,13 @@ export function PlaygroundTab({
     } else {
       if (!isFlow && imageModel !== "muse-image-2.0") n += 1
       if (responseFormat !== "url") n += 1
+      if (outputFormat !== "auto") n += 1
+      if (imageBg !== "auto") n += 1
     }
     if (timeoutSec.trim()) n += 1
     if (!isFlow && extraText.trim()) n += 1
     return n
-  }, [mode, videoModel, imageModel, isFlow, resolution, responseFormat, timeoutSec, extraText])
+  }, [mode, videoModel, imageModel, isFlow, resolution, responseFormat, outputFormat, imageBg, timeoutSec, extraText])
 
   const switchMode = (next: StudioMode) => {
     setMode(next)
@@ -577,6 +583,8 @@ export function PlaygroundTab({
           size: ratio,
           response_format: responseFormat,
         }
+        if (outputFormat !== "auto") requestBody.output_format = outputFormat
+        if (imageBg !== "auto") requestBody.background = imageBg
         if (imagesPayload.length) requestBody.images = imagesPayload
         if (videosPayload.length) requestBody.videos = videosPayload
         if (audiosPayload.length) requestBody.audios = audiosPayload
@@ -872,6 +880,66 @@ export function PlaygroundTab({
                       {tr("flow_accounts_unavailable")}: {flowError}
                     </p>
                   )}
+                </div>
+              )}
+
+              {mode === "image" && (
+                <div className="grid grid-cols-2 gap-2" data-testid="studio-image-options">
+                  <div className="space-y-1.5">
+                    <Label>{tr("studio_label_output_format")}</Label>
+                    <Select
+                      value={outputFormat}
+                      onValueChange={(v) => {
+                        const next = v as OutputFormat
+                        setOutputFormat(next)
+                        if (next === "jpeg" && imageBg === "transparent") setImageBg("auto")
+                      }}
+                    >
+                      <SelectTrigger size="sm" className="h-8 w-full text-xs font-mono">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="auto" className="text-xs">
+                          {tr("studio_bg_auto")}
+                        </SelectItem>
+                        <SelectItem value="png" className="font-mono text-xs">
+                          PNG
+                        </SelectItem>
+                        <SelectItem value="webp" className="font-mono text-xs">
+                          WebP
+                        </SelectItem>
+                        <SelectItem value="jpeg" className="font-mono text-xs" disabled={imageBg === "transparent"}>
+                          JPEG
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>{tr("studio_label_background")}</Label>
+                    <Select
+                      value={imageBg}
+                      onValueChange={(v) => {
+                        const next = v as ImageBackground
+                        setImageBg(next)
+                        if (next === "transparent" && outputFormat === "jpeg") setOutputFormat("png")
+                      }}
+                    >
+                      <SelectTrigger size="sm" className="h-8 w-full text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="auto" className="text-xs">
+                          {tr("studio_bg_auto")}
+                        </SelectItem>
+                        <SelectItem value="transparent" className="text-xs">
+                          {tr("studio_bg_transparent")}
+                        </SelectItem>
+                        <SelectItem value="opaque" className="text-xs">
+                          {tr("studio_bg_opaque")}
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
                 </div>
               )}
 
@@ -1339,7 +1407,13 @@ export function PlaygroundTab({
                   <img
                     src={stage.url}
                     alt={stage.prompt || ""}
-                    className="max-h-[460px] max-w-full rounded-lg border bg-black/30 object-contain shadow-md"
+                    style={{
+                      backgroundImage:
+                        "linear-gradient(45deg, rgba(128,128,128,.22) 25%, transparent 25%), linear-gradient(-45deg, rgba(128,128,128,.22) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, rgba(128,128,128,.22) 75%), linear-gradient(-45deg, transparent 75%, rgba(128,128,128,.22) 75%)",
+                      backgroundSize: "16px 16px",
+                      backgroundPosition: "0 0, 0 8px, 8px -8px, -8px 0px",
+                    }}
+                    className="max-h-[460px] max-w-full rounded-lg border object-contain shadow-md"
                   />
                 )
               ) : stage && !stage.ok ? (

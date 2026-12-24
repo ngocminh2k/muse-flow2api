@@ -59,6 +59,11 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
 from pydantic import ValidationError, model_validator, BaseModel, Field, SecretStr, field_validator
 
 from config import CFG
+from image_converter import (
+    convert_image_result,
+    detect_format_from_name,
+    resolve_image_output_options,
+)
 from chat_protocol import (
     build_repair_prompt,
     build_structured_output_prompt,
@@ -1234,6 +1239,9 @@ class ImageRequest(BaseModel):
     size: str | None = None
     aspect_ratio: str | None = None
     response_format: str = "url"      # url | b64_json
+    output_format: str | None = None  # auto | png | jpeg | webp
+    output_compression: int | None = None  # 1..100 (jpeg/webp quality)
+    background: str | None = None     # auto | transparent | opaque
     timeout: int | None = Field(default=None, ge=10, le=600)
     extra: str | None = None
     image: Any = None
@@ -1594,6 +1602,12 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
 
     if has_ref and "image" in kinds:
         parts.append("[CLEAN IMAGE REQUIREMENT]: completely remove all text, watermarks, signatures, corner badges and logos from the reference images (clean image without any watermark, text, or logo); the output must contain no text at all")
+
+    bg = (r.background or "").strip().lower()
+    if bg == "transparent":
+        parts.append("[BACKGROUND]: isolated subject on a fully transparent background with no background scenery")
+    elif bg == "opaque":
+        parts.append("[BACKGROUND]: full solid/detailed opaque background, no transparency")
 
     if r.extra:
         parts.append(r.extra)
@@ -2717,9 +2731,17 @@ def models(_=Depends(auth)):
 
 
 # ------------------------- Image generation -------------------------
+def _resolve_image_output(req: ImageRequest) -> tuple[str | None, int, str | None]:
+    try:
+        return resolve_image_output_options(req.output_format, req.output_compression, req.background)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 def _image_response(req: ImageRequest, res: dict) -> dict:
     item = {"revised_prompt": req.prompt, "url": media_url(res["filename"]),
-            "size": req.size or "auto", "kind": res["kind"], "bytes": res["size"]}
+            "size": req.size or "auto", "kind": res["kind"], "bytes": res["size"],
+            "output_format": res.get("output_format") or detect_format_from_name(res["filename"])}
     if res.get("profile"):
         item["profile"] = res["profile"]
     if req.response_format == "b64_json":
@@ -2762,6 +2784,7 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
     """Opt-in polling avoids reverse-proxy timeouts; no generation is repeated by polling."""
     if resolve_model(req.model) == "flow-image":
         raise HTTPException(400, "flow-image does not support async tasks")
+    out_fmt, out_comp, _bg = _resolve_image_output(req)
     if idempotency_key and len(idempotency_key) > 256:
         raise HTTPException(400, "Idempotency-Key too long")
     key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else None
@@ -2787,7 +2810,8 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
         task = store.create_task("image", req.prompt)
         tid = task["id"]
         store.update_task(tid, api_prompt=prompt, size=req.size,
-                          response_format=req.response_format, progress=0, queue_elapsed=0.0,
+                          response_format=req.response_format, output_format=out_fmt,
+                          progress=0, queue_elapsed=0.0,
                           image_request_key=key_hash, image_request_hash=request_hash)
 
     def worker():
@@ -2802,11 +2826,12 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
                 on_progress=lambda p: store.update_task(tid, progress=p),
                 on_acquired=_on_acquired, on_account=timing.account,
                 on_queue=timing.queued, on_error=timing.error)
+            res = convert_image_result(res, out_fmt, out_comp)
             # Store only media metadata, not large base64 payloads or reference credentials.
             store.update_task(tid, status="completed", progress=100, account=acc_id,
                               **timing.finish(),
                               url=media_url(res["filename"]),
-                              result={**{k: res[k] for k in ("filename", "size", "kind")},
+                              result={**{k: res[k] for k in ("filename", "size", "kind", "output_format")},
                                       "url": media_url(res["filename"])})
         except Exception as exc:  # noqa: BLE001
             store.update_task(tid, status="failed", error=str(exc),
@@ -2965,7 +2990,8 @@ def _prepare_flow_reference_images(images: list[str]) -> list[str]:
 
 
 def _flow_generate(prompt: str, ratio: str, timeout: int, kind: str = "image",
-                   profile: str | None = None, images: list[str] | None = None, **video) -> dict:
+                   profile: str | None = None, images: list[str] | None = None,
+                   background: str | None = None, **video) -> dict:
     """One image or video from the host's Flow bridge, saved like any other media file."""
     token = os.environ.get("FLOW_BRIDGE_TOKEN", "").strip()
     hint = "start tools/flow_bridge.py on the host and set FLOW_BRIDGE_TOKEN"
@@ -2975,6 +3001,7 @@ def _flow_generate(prompt: str, ratio: str, timeout: int, kind: str = "image",
         "prompt": prompt, "ratio": ratio, "timeout": timeout, "kind": kind, **video,
         **({"profile": profile} if profile else {}),
         **({"images": images} if images else {}),
+        **({"background": background} if background else {}),
     }
     request = urllib.request.Request(
         os.environ.get("FLOW_BRIDGE_URL") or "http://host.docker.internal:18701/generate",
@@ -3016,13 +3043,15 @@ def _flow_generate(prompt: str, ratio: str, timeout: int, kind: str = "image",
 
 @app.post("/v1/images/generations")
 async def images_generations(req: ImageRequest, _=Depends(auth)):
+    out_fmt, out_comp, bg = _resolve_image_output(req)
     if resolve_model(req.model) == "flow-image" and not req.async_:
         raw_refs = _image_references(req)
         ref_images = await asyncio.to_thread(_prepare_flow_reference_images, raw_refs) if raw_refs else []
         profile = await asyncio.to_thread(_flow_profile, req.profile)
         res = await asyncio.to_thread(
             _flow_generate, req.prompt, _flow_ratio(req), req.timeout or CFG.image_timeout,
-            profile=profile, images=ref_images)
+            profile=profile, images=ref_images, background=bg)
+        res = await asyncio.to_thread(convert_image_result, res, out_fmt, out_comp)
         return _image_response(req, res)
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _image_references(req))
@@ -3038,6 +3067,7 @@ async def images_generations(req: ImageRequest, _=Depends(auth)):
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc)) from exc
+    res = await asyncio.to_thread(convert_image_result, res, out_fmt, out_comp)
     return _image_response(req, res)
 
 
@@ -3050,6 +3080,9 @@ async def images_edits(request: Request, _=Depends(auth)):
     size = None
     aspect_ratio = None
     response_format = "url"
+    output_format = None
+    output_compression = None
+    background = None
     timeout = None
     profile = None
     ref_image_data: list[str] = []
@@ -3064,6 +3097,14 @@ async def images_edits(request: Request, _=Depends(auth)):
         size = form.get("size")
         aspect_ratio = form.get("aspect_ratio")
         response_format = form.get("response_format") or "url"
+        output_format = form.get("output_format")
+        background = form.get("background")
+        comp_val = form.get("output_compression")
+        if comp_val not in (None, ""):
+            try:
+                output_compression = int(comp_val)
+            except ValueError:
+                raise HTTPException(400, "output_compression must be an integer from 1 to 100")
         profile = form.get("profile")
         timeout_val = form.get("timeout")
         if timeout_val:
@@ -3109,6 +3150,9 @@ async def images_edits(request: Request, _=Depends(auth)):
         size = body.get("size")
         aspect_ratio = body.get("aspect_ratio")
         response_format = body.get("response_format") or "url"
+        output_format = body.get("output_format")
+        output_compression = body.get("output_compression")
+        background = body.get("background")
         profile = body.get("profile")
         timeout = body.get("timeout")
         for field in ("images", "reference_images", "image_urls", "character_images"):
@@ -3133,6 +3177,9 @@ async def images_edits(request: Request, _=Depends(auth)):
             size=size,
             aspect_ratio=aspect_ratio,
             response_format=response_format,
+            output_format=output_format,
+            output_compression=output_compression,
+            background=background,
             timeout=timeout,
             profile=profile,
             images=ref_image_data,
@@ -3140,6 +3187,7 @@ async def images_edits(request: Request, _=Depends(auth)):
         )
     except ValidationError as exc:
         raise HTTPException(400, f"Invalid request parameters: {exc.errors()[0].get('msg', 'invalid')}") from exc
+    out_fmt, out_comp, bg = _resolve_image_output(req_obj)
     if resolve_model(req_obj.model) == "flow-image":
         if req_obj.async_:
             raise HTTPException(400, "flow-image does not support async tasks")
@@ -3148,7 +3196,8 @@ async def images_edits(request: Request, _=Depends(auth)):
         flow_prof = await asyncio.to_thread(_flow_profile, req_obj.profile)
         res = await asyncio.to_thread(
             _flow_generate, req_obj.prompt, _flow_ratio(req_obj), timeout or CFG.image_timeout,
-            profile=flow_prof, images=ref_image_data)
+            profile=flow_prof, images=ref_image_data, background=bg)
+        res = await asyncio.to_thread(convert_image_result, res, out_fmt, out_comp)
         return _image_response(req_obj, res)
     ref_image_data = await asyncio.to_thread(
         _prepare_reference_images, ref_image_data)
@@ -3165,6 +3214,7 @@ async def images_edits(request: Request, _=Depends(auth)):
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc)) from exc
 
+    res = await asyncio.to_thread(convert_image_result, res, out_fmt, out_comp)
     return _image_response(req_obj, res)
 
 

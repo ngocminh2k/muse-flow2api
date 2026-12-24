@@ -237,8 +237,12 @@ try {
     }
     await fs.writeFile(OUT + ".json", JSON.stringify({ mime: "video/mp4", credits }), "utf8");
   } else {
-  const dataUrl = await page.evaluate(async (url) => {
-    const res = await fetch(url, { credentials: "include" });
+  const fullSrc = src.replace(/=s\d+[^/]*$/, "=s0");
+  const dataUrl = await page.evaluate(async ({ primary, fallback }) => {
+    let res = await fetch(primary, { credentials: "include" });
+    if (!res.ok && fallback && fallback !== primary) {
+      res = await fetch(fallback, { credentials: "include" });
+    }
     if (!res.ok) throw new Error("Image download failed: HTTP " + res.status);
     const blob = await res.blob();
     return await new Promise((resolve, reject) => {
@@ -247,7 +251,7 @@ try {
       reader.onerror = () => reject(reader.error);
       reader.readAsDataURL(blob);
     });
-  }, src);
+  }, { primary: fullSrc, fallback: src });
   const [head, b64] = dataUrl.split(",", 2);
   await fs.writeFile(OUT, Buffer.from(b64, "base64"));
   await fs.writeFile(OUT + ".json", JSON.stringify({ mime: head.slice(5).split(";")[0] }), "utf8");
@@ -426,9 +430,15 @@ def classify(code: str, reply: str, message: str = "") -> tuple[int, str]:
     return status, f"{message}: {reply}"
 
 
-def build_text(prompt: str, ratio: str, kind: str, duration: int | None, resolution: str | None) -> str:
+def build_text(prompt: str, ratio: str, kind: str, duration: int | None, resolution: str | None,
+               background: str | None = None) -> str:
     if kind == "video":
         return f"create 1 video {duration} seconds, {ratio}, {resolution}. {prompt}"
+    if background == "transparent":
+        return (f"Create 1 image using Nano Banana 3 with a fully transparent background "
+                f"(no background, isolated subject on transparent alpha PNG): {prompt}, aspect ratio {ratio}")
+    if background == "opaque":
+        return f"Tạo đúng 1 hình ảnh có nền đầy đủ (không trong suốt): {prompt}, tỉ lệ {ratio}"
     return f"Tạo đúng 1 hình ảnh: {prompt}, tỉ lệ {ratio}"
 
 
@@ -470,7 +480,8 @@ def parse_images(raw: object) -> tuple[tuple[bytes, str], ...]:
 
 def generate(prompt: str, ratio: str, timeout: int, kind: str, duration: int | None,
              resolution: str | None, profile: str,
-             images: Sequence[tuple[bytes, str]] = ()) -> tuple[int, dict, str]:
+             images: Sequence[tuple[bytes, str]] = (),
+             background: str | None = None) -> tuple[int, dict, str]:
     """One attempt on one profile: (HTTP status, body, outcome code)."""
     space = f"flow-{kind}-{uuid.uuid4().hex}"
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -482,7 +493,7 @@ def generate(prompt: str, ratio: str, timeout: int, kind: str, duration: int | N
             ref_path.write_bytes(img_bytes)
             ref_files.append(ref_path.as_posix())
         try:
-            output = run_ego(build_script(SCRIPT, TEXT=build_text(prompt, ratio, kind, duration, resolution),
+            output = run_ego(build_script(SCRIPT, TEXT=build_text(prompt, ratio, kind, duration, resolution, background),
                                           RATIO=ratio, TIMEOUT=timeout, SPACE=space, OUT=out.as_posix(),
                                           KIND=kind, PROFILE=profile, REF_FILES=ref_files), tmp,
                              timeout + (240 if kind == "video" else 60))  # video: extra download
@@ -576,7 +587,8 @@ class FlowPool:
 
 def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | None,
             resolution: str | None, profile: str | None,
-            images: Sequence[tuple[bytes, str]] = (), attempt=generate,
+            images: Sequence[tuple[bytes, str]] = (),
+            background: str | None = None, attempt=generate,
             pool: FlowPool | None = None, allowed: list[str] | None = None) -> tuple[int, dict]:
     """An explicit profile is tried alone; Auto spreads across least-loaded profiles and fails over on SWITCH."""
     names = [profile] if profile else (list(allowed) if allowed is not None else selected_profiles())
@@ -605,7 +617,8 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
             try:
                 status, body, code = attempt(
                     prompt, ratio, left, kind, duration, resolution, name,
-                    **({"images": images} if images else {}))
+                    **({"images": images} if images else {}),
+                    **({"background": background} if background else {}))
             except Exception as exc:  # noqa: BLE001
                 status, body, code = 502, {"error": str(exc)}, "error"
         finally:
@@ -620,7 +633,7 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
 
 
 def parse_job(data: object, allowed: list[str] | None = None) -> tuple[
-    str, str, int, str, int | None, str | None, str | None, tuple[tuple[bytes, str], ...]
+    str, str, int, str, int | None, str | None, str | None, tuple[tuple[bytes, str], ...], str | None
 ]:
     if not isinstance(data, dict):
         raise ValueError("body must be a JSON object")
@@ -651,7 +664,14 @@ def parse_job(data: object, allowed: list[str] | None = None) -> tuple[
     elif profile not in usable:
         raise ValueError("profile must be auto or one of " + ", ".join(usable))
     images = parse_images(data.get("images"))
-    return prompt, ratio, min(600, max(30, timeout)), kind, duration, resolution, profile, images
+    raw_bg = data.get("background")
+    if raw_bg in (None, "", "auto"):
+        background = None
+    elif isinstance(raw_bg, str) and raw_bg.strip().lower() in ("transparent", "opaque"):
+        background = raw_bg.strip().lower()
+    else:
+        raise ValueError("background must be auto, transparent, or opaque")
+    return prompt, ratio, min(600, max(30, timeout)), kind, duration, resolution, profile, images, background
 
 
 def load_env(name: str) -> str:
@@ -749,8 +769,19 @@ def selftest() -> None:
     first, rest = script.split("\n", 1)
     assert rest == "// body\n" and first.isascii()
     assert json.loads(first.removeprefix("const PROMPT = ").removesuffix(";")) == hostile
-    assert parse_job({"prompt": "x", "ratio": "1:1", "timeout": 5}) == ("x", "1:1", 30, "image", None, None, None, ())
-    assert parse_job({"prompt": "x", "ratio": "9:16", "kind": "video"}) == ("x", "9:16", 240, "video", 5, "720p", None, ())
+    assert parse_job({"prompt": "x", "ratio": "1:1", "timeout": 5}) == ("x", "1:1", 30, "image", None, None, None, (), None)
+    assert parse_job({"prompt": "x", "ratio": "9:16", "kind": "video"}) == ("x", "9:16", 240, "video", 5, "720p", None, (), None)
+    assert parse_job({"prompt": "x", "ratio": "1:1", "background": "transparent"})[8] == "transparent"
+    assert parse_job({"prompt": "x", "ratio": "1:1", "background": "opaque"})[8] == "opaque"
+    assert parse_job({"prompt": "x", "ratio": "1:1", "background": "auto"})[8] is None
+    for bad_bg in ("white", 123, True):
+        try:
+            parse_job({"prompt": "x", "ratio": "1:1", "background": bad_bg})
+        except ValueError:
+            continue
+        raise AssertionError(f"Expected ValueError for bad background: {bad_bg}")
+    assert "Nano Banana 3" in build_text("apple", "1:1", "image", None, None, "transparent")
+    assert "transparent" in build_text("apple", "1:1", "image", None, None, "transparent")
     png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()
     jpg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0fake").decode()
     parsed_refs = parse_job({

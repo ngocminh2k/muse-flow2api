@@ -104,6 +104,9 @@ Cần xác thực. Với hai model Google Flow (`flow-image`, `flow-video`), ser
 | `size` | `string \| null` | `null` | Tỉ lệ hoặc kích thước. Với `flow-image`: nhận `16:9`, `9:16`, `1:1`, `4:3`, `3:4` (hoặc `1280x720`, `1920x1080`, `720x1280`, `1080x1920`, `1024x1024`, `landscape`, `portrait`, `square`; mặc định `16:9`). |
 | `aspect_ratio` | `string \| null` | `null` | Tỉ lệ khung hình (ưu tiên cùng `size`). |
 | `response_format` | `string` | `"url"` | `"url"` (trả đường dẫn `/v1/media/...`) hoặc `"b64_json"` (trả base64 trực tiếp). |
+| `output_format` | `string \| null` | `null` (`"auto"`) | Chuyển đổi định dạng ảnh đầu ra: `"auto"` (giữ nguyên gốc), `"png"`, `"jpeg"` (bí danh `"jpg"`), `"webp"`. Giúp thống nhất định dạng giữa Muse (`webp`) và Google Flow (`png`). Khi chuyển ảnh có alpha sang `jpeg`, nền trong suốt tự được lấp màu trắng. |
+| `output_compression` | `int \| null` | `90` | Chất lượng nén (`1`–`100`) khi `output_format` là `"jpeg"` hoặc `"webp"`. |
+| `background` | `string \| null` | `null` (`"auto"`) | `"auto"`, `"transparent"` (tạo ảnh **không nền** — với `flow-image` sử dụng Google Flow **Nano Banana 3** trả về **RGBA PNG độ phân giải gốc** có kênh alpha trong suốt thật; tự đặt `output_format: "png"` nếu bỏ trống và trả `400` nếu chọn `jpeg`), hoặc `"opaque"`. |
 | `timeout` | `int \| null` | `240` | Thời gian chờ tối đa (giây, từ `10` đến `600`). |
 | `profile` | `string \| null` | `null` (`"auto"`) | **Chỉ dùng cho `flow-image`**. `"auto"` / bỏ trống để tự chọn & tự đổi profile khi hết tín dụng/chưa đăng nhập; hoặc truyền đúng tên một profile đang bật (lấy từ `GET /v1/models`). |
 | `async` | `bool` | `false` | **Chỉ dùng cho `muse-image*`**. Nếu `true`, trả HTTP `202` kèm `task_id` để poll tại `/v1/images/tasks/{id}`. `flow-image` trả `400`. |
@@ -119,10 +122,11 @@ Khi `response_format: "url"`:
   "data": [
     {
       "revised_prompt": "A cinematic sunrise over Ha Long Bay",
-      "url": "http://127.0.0.1:18610/v1/media/e40a41970a4e402bb936334fe300cae6.webp",
+      "url": "http://127.0.0.1:18610/v1/media/e40a41970a4e402bb936334fe300cae6.png",
       "size": "16:9",
       "kind": "image",
-      "bytes": 184320,
+      "output_format": "png",
+      "bytes": 1335379,
       "profile": "flow_01"
     }
   ]
@@ -131,16 +135,30 @@ Khi `response_format: "url"`:
 *(Trường `profile` chỉ có mặt khi dùng `flow-image`. Nếu `response_format: "b64_json"`, trường `url` được thay bằng `b64_json`.)*
 
 ### `POST /v1/images/edits` (Muse & Google Flow)
-Chấp nhận cả `multipart/form-data` (trường file `image` / `image[]`, có thể lặp nhiều lần; với `flow-image` có thể truyền thêm trường `profile`) lẫn `application/json`. Trả cùng cấu trúc JSON như `/v1/images/generations`.
+Chấp nhận cả `multipart/form-data` (trường file `image` / `image[]`, có thể lặp nhiều lần; hỗ trợ thêm `profile`, `output_format`, `output_compression`, `background`) lẫn `application/json`. Trả cùng cấu trúc JSON như `/v1/images/generations`.
 - Với `model: "flow-image"`: chỉ nhận ảnh tham chiếu (tối đa **4 ảnh**, 20 MiB/ảnh, tổng 50 MiB; không hỗ trợ `async: true`, không nhận video/audio/PDF).
 
 ```bash
-# Sửa ảnh qua Google Flow bằng multipart/form-data
+# Tạo ảnh không nền (transparent PNG) bằng Google Flow Nano Banana 3
+curl -X POST "http://127.0.0.1:18610/v1/images/generations" \
+  -H "Authorization: Bearer $MUSE2API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "flow-image",
+    "prompt": "A cute red apple icon",
+    "size": "1:1",
+    "background": "transparent",
+    "output_format": "png"
+  }'
+
+# Sửa ảnh qua Google Flow bằng multipart/form-data và ép xuất WebP
 curl -X POST "http://127.0.0.1:18610/v1/images/edits" \
   -H "Authorization: Bearer $MUSE2API_KEY" \
   -F "model=flow-image" \
   -F "prompt=Đổi bối cảnh sang bãi biển lúc hoàng hôn, giữ nguyên nhân vật" \
   -F "size=16:9" \
+  -F "output_format=webp" \
+  -F "output_compression=90" \
   -F "profile=auto" \
   -F "image=@portrait.png"
 ```
