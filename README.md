@@ -16,6 +16,8 @@ Bản fork từ **[HadesDev99/muse2api](https://github.com/HadesDev99/muse2api)*
 Từ phiên bản **v2.0.0**, Muse2API thay thế hoàn toàn luồng Chromium nặng nề trên đường nóng bằng **Rust Tokio Noise Worker (`muse-noise-worker`)** nói chuyện trực tiếp với máy chủ Muse qua giao thức mã hóa `Noise_XX_25519_AESGCM_SHA256`, kết hợp **SQLite WAL + bộ lập lịch chỉ mục `O(1)/O(log N)`** và **kho Proxy WireGuard (`wireproxy`) / HTTP / SOCKS5 tích hợp sẵn**. Container giảm khoảng **88% RAM**, chịu tải **1000+ yêu cầu đồng thời** và quản lý mượt **100.000+ tài khoản**.
 
 > **Về bản fork này**: Phát triển từ [HadesDev99/muse2api](https://github.com/HadesDev99/muse2api) (gốc [czg86389-hub/muse2api](https://github.com/czg86389-hub/muse2api)) để bổ sung hỗ trợ tạo ảnh & video qua **Google Flow** bằng cầu nối phía host (`tools/flow_bridge.py` + `ego lite`), quản lý profile Flow ngay trên giao diện quản trị và bộ cài đặt/khay hệ thống Windows (`setup.bat`, `run.bat`).
+>
+> **Tài liệu API đầy đủ (Endpoints, Request/Response, Python/JS/curl, Mã lỗi):** xem [API.md](API.md).
 
 ---
 
@@ -212,6 +214,8 @@ Mở tab **Pool Proxy** trong `/admin`:
 ---
 
 ## Ví dụ gọi API
+
+> Xem tài liệu tham chiếu đầy đủ tất cả endpoint, schema request/response, mã lỗi và ví dụ Python/TypeScript tại **[API.md](API.md)**.
 
 Mọi endpoint được bảo vệ đều chấp nhận một trong hai header:
 

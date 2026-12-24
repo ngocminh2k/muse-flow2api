@@ -37,6 +37,21 @@ curl -X POST "${effectiveBase}/v1/videos" \\
 # 2. Poll result
 curl "${effectiveBase}/v1/videos/<task_id>" \\
   -H "Authorization: Bearer $MUSE2API_KEY"`,
+    flow: `# Google Flow image (sync: 16:9, 9:16, 1:1, 4:3, 3:4)
+curl -X POST "${effectiveBase}/v1/images/generations" \\
+  -H "Authorization: Bearer $MUSE2API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"flow-image","prompt":"Sunrise over Ha Long Bay","size":"16:9","profile":"auto"}'
+
+# Google Flow video (async: 3-10s, 360p/720p, 16:9 or 9:16)
+curl -X POST "${effectiveBase}/v1/videos" \\
+  -H "Authorization: Bearer $MUSE2API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"flow-video","prompt":"Ocean waves at golden hour","duration":5,"size":"16:9","resolution":"720p","profile":"auto"}'
+
+# Poll & download MP4
+curl "${effectiveBase}/v1/videos/<task_id>" -H "Authorization: Bearer $MUSE2API_KEY"
+curl -L "${effectiveBase}/v1/videos/<task_id>/content" -H "Authorization: Bearer $MUSE2API_KEY" -o out.mp4`,
     python: `from openai import OpenAI
 
 client = OpenAI(base_url="${effectiveBase}/v1", api_key="m2a_...")
@@ -117,6 +132,18 @@ print(img.data[0].url)`,
                     POST /v1/videos, GET /v1/videos/{"{id}"}
                   </TableCell>
                 </TableRow>
+                <TableRow>
+                  <TableCell className="font-mono font-medium whitespace-nowrap">flow-image</TableCell>
+                  <TableCell className="font-mono text-[11px] text-muted-foreground">
+                    POST /v1/images/generations (sync, profile)
+                  </TableCell>
+                </TableRow>
+                <TableRow>
+                  <TableCell className="font-mono font-medium whitespace-nowrap">flow-video</TableCell>
+                  <TableCell className="font-mono text-[11px] text-muted-foreground">
+                    POST /v1/videos, GET /v1/videos/{"{id}"} (+ /content)
+                  </TableCell>
+                </TableRow>
               </TableBody>
             </Table>
           </CardContent>
@@ -137,6 +164,7 @@ print(img.data[0].url)`,
               <TabsTrigger value="chat">Chat</TabsTrigger>
               <TabsTrigger value="image">Image</TabsTrigger>
               <TabsTrigger value="video">Video</TabsTrigger>
+              <TabsTrigger value="flow">Google Flow</TabsTrigger>
               <TabsTrigger value="python">Python</TabsTrigger>
             </TabsList>
             {Object.entries(snippets).map(([key, code]) => (
@@ -194,6 +222,7 @@ print(img.data[0].url)`,
               <TableBody>
                 {[
                   ["GET", "/admin/status"],
+                  ["GET, PUT", "/admin/flow/profiles"],
                   ["GET, POST", "/admin/accounts"],
                   ["PATCH, DELETE", "/admin/accounts/{id}"],
                   ["POST", "/admin/accounts/{id}/test"],
