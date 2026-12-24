@@ -417,13 +417,13 @@ while (true) {
 | `402` | Tài khoản Flow hết tín dụng (`not enough credits`) | Tick thêm profile còn tín dụng trong `/admin` hoặc nạp thêm credits. |
 | `404` | Không tìm thấy `task_id` hoặc file media | Kiểm tra lại ID / file đã quá hạn `MUSE2API_MEDIA_RETENTION_DAYS`. |
 | `409` | Dùng lại `Idempotency-Key` với payload khác (trên `/v1/images/tasks`) | Đổi `Idempotency-Key` mới cho request mới. |
-| `429` | **Flow bridge đang bận** (`a Flow generation is already running`) hoặc hàng đợi ảnh Muse đã đầy | **Lưu ý**: `tools/flow_bridge.py` chỉ chạy **1 tác vụ Flow tại một thời điểm**. Chờ job hiện tại xong rồi retry với backoff. |
+| `429` | Hàng đợi Flow vượt quá `FLOW_MAX_QUEUE` / chờ hết `timeout`, hoặc hàng đợi ảnh Muse đã đầy | Bridge chạy **song song** tới `FLOW_MAX_CONCURRENCY` (mặc định `4`) và tự xếp hàng chờ tới `FLOW_MAX_QUEUE` (mặc định `32`). Nếu vẫn nhận `429`, giảm nhịp gửi hoặc tăng các biến `FLOW_MAX_*` trong `.env`. |
 | `502` | Upstream Muse/Flow trả lỗi hoặc tạo thất bại | Đọc nội dung `error` và retry nếu là lỗi tạm thời. |
 | `503` | Flow bridge chưa chạy / thiếu `FLOW_BRIDGE_TOKEN` / profile chưa đăng nhập Google Flow / không có tài khoản Muse khả dụng | Chạy `run.bat` (hoặc `python tools/flow_bridge.py`), kiểm tra `FLOW_BRIDGE_TOKEN` trong `.env` và đăng nhập lại profile trong `ego lite`. |
 | `504` | Quá thời gian chờ (`timeout`) | Tăng `timeout` (tối đa `600` giây) và kiểm tra trình duyệt `ego lite`. |
 
 ### Những điểm cần nhớ để tích hợp nhanh không bị vấp
-1. **Không gọi song song nhiều request Flow**: Bridge chỉ giữ 1 lock duy nhất (`BUSY`); gửi 2 request `flow-image`/`flow-video` cùng lúc sẽ nhận `429`. Hãy xếp hàng ở phía client hoặc chờ từng job hoàn tất.
-2. **Đặt HTTP client timeout đủ dài cho `flow-image`**: Vì `POST /v1/images/generations` với `flow-image` là **đồng bộ**, hãy đặt timeout phía client tối thiểu `180–300` giây.
-3. **`flow-video` luôn là bất đồng bộ**: `POST /v1/videos` trả ngay `task_id`; đừng kỳ vọng nhận URL video ngay trong response đầu tiên — hãy poll `GET /v1/videos/{task_id}`.
+1. **Chạy song song & tự động xếp hàng**: `tools/flow_bridge.py` hỗ trợ chạy **song song nhiều job Flow cùng lúc** (mặc định `FLOW_MAX_CONCURRENCY=4`, tối đa `FLOW_MAX_PER_PROFILE=2` job mỗi profile, tự ưu tiên chia đều sang các profile đang rảnh trước). Nếu gửi vượt ngưỡng đồng thời, các request dư sẽ tự động xếp hàng chờ (tối đa `FLOW_MAX_QUEUE=32`) thay vì trả `429` ngay.
+2. **Đặt HTTP client timeout đủ dài cho `flow-image`**: Vì `POST /v1/images/generations` với `flow-image` là **đồng bộ**, hãy đặt timeout phía client tối thiểu `180–300` giây (tăng thêm nếu gửi lô lớn để có thời gian chờ trong hàng đợi).
+3. **`flow-video` luôn là bất đồng bộ**: `POST /v1/videos` trả ngay `task_id`; bạn có thể gửi nhiều `POST /v1/videos` song song rồi poll từng `GET /v1/videos/{task_id}`.
 4. **Kiểm tra nhanh trước khi gọi**: Gọi `GET /v1/models` — nếu mục `flow-image` có `"profiles": [...]` không rỗng và không có `profiles_error`, hệ thống Flow đã sẵn sàng 100%.

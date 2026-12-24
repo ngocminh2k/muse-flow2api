@@ -2982,9 +2982,10 @@ async def images_generations(req: ImageRequest, _=Depends(auth)):
     if resolve_model(req.model) == "flow-image" and not req.async_:
         if _image_references(req):
             raise HTTPException(400, "flow-image does not support reference images")
+        profile = await asyncio.to_thread(_flow_profile, req.profile)
         res = await asyncio.to_thread(
             _flow_generate, req.prompt, _flow_ratio(req), req.timeout or CFG.image_timeout,
-            profile=_flow_profile(req.profile))
+            profile=profile)
         return _image_response(req, res)
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _image_references(req))
@@ -3126,7 +3127,9 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
     if flow:
         if _video_references(req):
             raise HTTPException(400, "flow-video does not support reference media")
-        options = {**_flow_video_options(req), "profile": _flow_profile(req.profile)}
+        video_opts = _flow_video_options(req)
+        profile = await asyncio.to_thread(_flow_profile, req.profile)
+        options = {**video_opts, "profile": profile}
         prompt = req.prompt
     else:
         ref_images = await asyncio.to_thread(
@@ -3150,7 +3153,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
             def prog_cb(p):
                 store.update_task(task["id"], progress=p)
             if flow:
-                _on_acquired()  # no Muse account or queue; the bridge runs one job at a time
+                _on_acquired()  # no Muse account or queue; tools/flow_bridge.py handles parallel slots & queueing
                 res, acc_id = _flow_generate(prompt, timeout=timeout, kind="video", **options), None
             else:
                 res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,

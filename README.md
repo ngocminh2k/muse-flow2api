@@ -26,7 +26,7 @@ Từ phiên bản **v2.0.0**, Muse2API thay thế hoàn toàn luồng Chromium n
 - **Model `flow-image` & `flow-video`**: Gọi trực tiếp qua các endpoint chuẩn `/v1/images/generations` và `/v1/videos`, trả về và lưu tệp media giống hệt các model Muse:
   - `flow-image`: Tạo 1 ảnh văn bản sang ảnh với các tỉ lệ `16:9`, `9:16`, `1:1`, `4:3`, `3:4`.
   - `flow-video`: Tạo 1 video (`3`–`10` giây, độ phân giải `360p` hoặc `720p`, tỉ lệ `16:9` hoặc `9:16`), tự xác nhận phê duyệt chi tiêu Flow credits cho đúng 1 video.
-- **Cầu nối host (`tools/flow_bridge.py`) + nhiều profile `ego lite`**: Chạy trên máy host tại `127.0.0.1:18701` (xác thực qua `FLOW_BRIDGE_TOKEN`), sử dụng các profile đã đăng nhập Google Flow trong `ego-browser` (không dùng profile mặc định). Ở chế độ `auto`, khi gặp lỗi chưa đăng nhập / không có quyền / thiếu profile / hết tín dụng, bridge tự chuyển sang profile tiếp theo; hoặc truyền `profile` cụ thể trong request.
+- **Cầu nối host (`tools/flow_bridge.py`) + nhiều profile `ego lite` chạy song song**: Chạy trên máy host tại `127.0.0.1:18701` (xác thực qua `FLOW_BRIDGE_TOKEN`), sử dụng các profile đã đăng nhập Google Flow trong `ego-browser` (không dùng profile mặc định). Hỗ trợ **chạy song song nhiều job** (`FLOW_MAX_CONCURRENCY=4`, `FLOW_MAX_PER_PROFILE=2`), tự ưu tiên phân bổ vào profile đang rảnh nhất và xếp hàng chờ (`FLOW_MAX_QUEUE=32`) thay vì từ chối `429` ngay. Ở chế độ `auto`, khi gặp lỗi chưa đăng nhập / không có quyền / thiếu profile / hết tín dụng, bridge tự chuyển sang profile tiếp theo; hoặc truyền `profile` cụ thể trong request.
 - **Quản lý tài khoản Flow & Playground trên `/admin`**: Tab **Pool tài khoản** có thẻ **Tài khoản Flow** (`/admin/flow/profiles`, lưu lựa chọn tại `data/flow_profiles.json`) cho phép tick chọn các profile `ego lite` đang hoạt động; tab **Playground** hỗ trợ chọn trực tiếp `flow-image`, `flow-video` và profile tương ứng.
 - **Khởi chạy 1 chạm trên Windows**:
   - `setup.bat` (`tools/setup.ps1`): Tự kiểm tra Docker Desktop, Python 3.9+ và `ego lite`, tạo `.env` và tự sinh `MUSE2API_KEY` + `FLOW_BRIDGE_TOKEN`, build & khởi chạy container.
@@ -363,6 +363,9 @@ curl -X POST "http://127.0.0.1:18610/v1/videos" \
 | `FLOW_BRIDGE_TOKEN` | Tự sinh (`setup.bat`) | Token dùng chung giữa container và `tools/flow_bridge.py` trên host cho `flow-image` / `flow-video` |
 | `FLOW_BRIDGE_URL` | `http://host.docker.internal:18701/generate` | Địa chỉ endpoint của `flow_bridge.py` phía host |
 | `FLOW_PROFILES` | `flow_01,flow_02,flow_03` | Danh sách tên profile `ego lite` mặc định khi chưa lưu chọn trong `data/flow_profiles.json` |
+| `FLOW_MAX_CONCURRENCY` | `4` | Số job Google Flow chạy song song tối đa trên `tools/flow_bridge.py` |
+| `FLOW_MAX_PER_PROFILE` | `2` | Số job song song tối đa trên mỗi profile `ego lite` (chế độ `auto` vẫn ưu tiên chia đều vào profile rảnh trước) |
+| `FLOW_MAX_QUEUE` | `32` | Số request tối đa được xếp hàng chờ slot trống trước khi trả `429` |
 | `MUSE2API_HOST` | `0.0.0.0` | IP lắng nghe của FastAPI bên trong dịch vụ |
 | `MUSE2API_PORT` | `18610` | Cổng HTTP của dịch vụ |
 | `MUSE2API_PUBLIC_BASE` | Trống | URL công khai bên ngoài (ví dụ `https://api.yourdomain.com`) |

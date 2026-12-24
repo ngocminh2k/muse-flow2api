@@ -26,8 +26,13 @@ RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4")
 VIDEO_RATIOS = ("16:9", "9:16")
 MAX_PROMPT = 4000
 MAX_BODY = 64 * 1024
-BUSY = threading.Lock()  # ponytail: one job at a time; a queue if callers ever need it
 DEFAULT_PROFILES = "flow_01,flow_02,flow_03"
+DEFAULT_MAX_CONCURRENCY = 4
+DEFAULT_MAX_PER_PROFILE = 2
+DEFAULT_MAX_QUEUE = 32
+EGO_START_LOCK = threading.Lock()
+_PROFILES_LOCK = threading.Lock()
+_PROFILES_INFLIGHT: tuple[threading.Event, list] | None = None
 # Auto moves to the next profile only for these: nothing was generated or charged.
 SWITCH = ("not_signed_in", "no_access", "no_profile", "no_credits")
 NO_PROFILE = "no Flow profile is selected: tick at least one in the admin UI under Flow accounts"
@@ -215,13 +220,38 @@ await fs.writeFile(OUT, JSON.stringify(list), "utf8");
 
 
 def ego_profiles() -> list[dict]:
-    """Asked from ego-browser every time: never cached."""
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        out = Path(tmp, "profiles.json")
-        output = run_ego(build_script(PROFILES_SCRIPT, OUT=out.as_posix()), tmp, 15)
-        if not out.is_file():
-            raise RuntimeError("ego-browser listed no profiles: " + output[-400:])
-        return json.loads(out.read_text(encoding="utf-8"))
+    """Asked from ego-browser every time: never cached; coalesces simultaneous in-flight calls."""
+    global _PROFILES_INFLIGHT
+    with _PROFILES_LOCK:
+        inflight = _PROFILES_INFLIGHT
+        if inflight is None:
+            event, box = threading.Event(), []
+            _PROFILES_INFLIGHT = (event, box)
+            leader = True
+        else:
+            event, box = inflight
+            leader = False
+    if not leader:
+        event.wait()
+        if isinstance(box[0], BaseException):
+            raise box[0]
+        return [dict(p) for p in box[0]]
+    try:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            out = Path(tmp, "profiles.json")
+            output = run_ego(build_script(PROFILES_SCRIPT, OUT=out.as_posix()), tmp, 15)
+            if not out.is_file():
+                raise RuntimeError("ego-browser listed no profiles: " + output[-400:])
+            result = json.loads(out.read_text(encoding="utf-8"))
+        box.append(result)
+        return [dict(p) for p in result]
+    except BaseException as exc:
+        box.append(exc)
+        raise
+    finally:
+        with _PROFILES_LOCK:
+            _PROFILES_INFLIGHT = None
+        event.set()
 
 
 def flow_profiles() -> list[dict]:
@@ -292,14 +322,15 @@ def find_ego() -> str | None:
 
 def start_ego_lite() -> None:
     """Open ego lite when it is installed and not running."""
-    app = next((p / "ego.exe" for p in ego_dirs() if (p / "ego.exe").is_file()), None)
-    if not app:
-        return
-    running = subprocess.run(["tasklist", "/FI", "IMAGENAME eq ego.exe", "/NH"], capture_output=True,
-                             creationflags=subprocess.CREATE_NO_WINDOW)
-    if b"ego.exe" not in running.stdout.lower():
-        os.startfile(app)
-        time.sleep(5)
+    with EGO_START_LOCK:
+        app = next((p / "ego.exe" for p in ego_dirs() if (p / "ego.exe").is_file()), None)
+        if not app:
+            return
+        running = subprocess.run(["tasklist", "/FI", "IMAGENAME eq ego.exe", "/NH"], capture_output=True,
+                                 creationflags=subprocess.CREATE_NO_WINDOW)
+        if b"ego.exe" not in running.stdout.lower():
+            os.startfile(app)
+            time.sleep(5)
 
 
 def run_ego(script: str, workdir: str, timeout: float) -> str:
@@ -385,28 +416,112 @@ def generate(prompt: str, ratio: str, timeout: int, kind: str, duration: int | N
                 pass
 
 
+class FlowPool:
+    """Bounded parallel slot scheduler across Flow profiles with queueing and least-loaded pick."""
+
+    def __init__(self, max_concurrency: int, max_per_profile: int, max_queue: int) -> None:
+        self.max_concurrency = max(1, max_concurrency)
+        self.max_per_profile = max(1, max_per_profile)
+        self.max_queue = max(0, max_queue)
+        self._cond = threading.Condition()
+        self._active_total = 0
+        self._active_by_profile: dict[str, int] = {}
+        self._waiting = 0
+
+    def acquire(self, candidates: list[str], deadline: float) -> str | None:
+        """Reserve a slot on the least-loaded eligible profile, waiting up to deadline."""
+        with self._cond:
+            picked = self._pick(candidates)
+            if picked is not None:
+                self._take(picked)
+                return picked
+            if self._waiting >= self.max_queue:
+                raise OverflowError("Flow queue is full; retry later")
+            self._waiting += 1
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    self._cond.wait(timeout=remaining)
+                    picked = self._pick(candidates)
+                    if picked is not None:
+                        self._take(picked)
+                        return picked
+            finally:
+                self._waiting -= 1
+
+    def release(self, profile: str) -> None:
+        with self._cond:
+            self._active_total = max(0, self._active_total - 1)
+            left = self._active_by_profile.get(profile, 1) - 1
+            if left > 0:
+                self._active_by_profile[profile] = left
+            else:
+                self._active_by_profile.pop(profile, None)
+            self._cond.notify_all()
+
+    def _pick(self, candidates: list[str]) -> str | None:
+        if self._active_total >= self.max_concurrency:
+            return None
+        best = None
+        best_load = self.max_per_profile
+        for name in candidates:
+            load = self._active_by_profile.get(name, 0)
+            if load < best_load:
+                best, best_load = name, load
+                if load == 0:
+                    break
+        return best
+
+    def _take(self, profile: str) -> None:
+        self._active_total += 1
+        self._active_by_profile[profile] = self._active_by_profile.get(profile, 0) + 1
+
+
 def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | None,
-            resolution: str | None, profile: str | None, attempt=generate) -> tuple[int, dict]:
-    """An explicit profile is tried alone; Auto walks the list while SWITCH allows it."""
-    names = [profile] if profile else selected_profiles()
+            resolution: str | None, profile: str | None, attempt=generate,
+            pool: FlowPool | None = None, allowed: list[str] | None = None) -> tuple[int, dict]:
+    """An explicit profile is tried alone; Auto spreads across least-loaded profiles and fails over on SWITCH."""
+    names = [profile] if profile else (list(allowed) if allowed is not None else selected_profiles())
     if not names:
         return 400, {"error": NO_PROFILE}
+    scheduler = pool or POOL
     deadline = time.monotonic() + timeout
-    for name in names:
-        left = max(30, int(deadline - time.monotonic()))
+    remaining = list(names)
+    last_name: str | None = None
+    status, body = 502, {"error": "no Flow profile attempted"}
+    while remaining:
         try:
-            status, body, code = attempt(prompt, ratio, left, kind, duration, resolution, name)
-        except Exception as exc:  # noqa: BLE001
-            status, body, code = 502, {"error": str(exc)}, "error"
-        print(f"flow {kind}: profile {name}: {code} {status}", flush=True)
+            name = scheduler.acquire(remaining, deadline)
+        except OverflowError as exc:
+            if last_name is not None:
+                break
+            return 429, {"error": str(exc)}
+        if name is None:
+            if last_name is not None:
+                break
+            return 429, {"error": "Flow bridge is busy: timed out waiting for a free slot"}
+        remaining.remove(name)
+        last_name = name
+        try:
+            left = max(30, int(deadline - time.monotonic()))
+            try:
+                status, body, code = attempt(prompt, ratio, left, kind, duration, resolution, name)
+            except Exception as exc:  # noqa: BLE001
+                status, body, code = 502, {"error": str(exc)}, "error"
+        finally:
+            scheduler.release(name)
+        sys.stdout.write(f"flow {kind}: profile {name}: {code} {status}\n")
+        sys.stdout.flush()
         if code not in SWITCH:
             break
-    if "error" in body:
-        body["error"] = f"profile {name}: {body['error']}"
-    return status, {**body, "profile": name}
+    if "error" in body and last_name is not None:
+        body = {**body, "error": f"profile {last_name}: {body['error']}"}
+    return status, {**body, **({"profile": last_name} if last_name is not None else {})}
 
 
-def parse_job(data: object) -> tuple[str, str, int, str, int | None, str | None, str | None]:
+def parse_job(data: object, allowed: list[str] | None = None) -> tuple[str, str, int, str, int | None, str | None, str | None]:
     if not isinstance(data, dict):
         raise ValueError("body must be a JSON object")
     prompt, ratio, timeout = data.get("prompt"), data.get("ratio"), data.get("timeout", 240)
@@ -428,13 +543,13 @@ def parse_job(data: object) -> tuple[str, str, int, str, int | None, str | None,
         if resolution not in ("360p", "720p"):
             raise ValueError("resolution must be 360p or 720p")
     profile = data.get("profile")
-    allowed = selected_profiles()
-    if not allowed:
+    usable = selected_profiles() if allowed is None else allowed
+    if not usable:
         raise ValueError(NO_PROFILE)
     if profile in (None, "", "auto"):
         profile = None
-    elif profile not in allowed:
-        raise ValueError("profile must be auto or one of " + ", ".join(allowed))
+    elif profile not in usable:
+        raise ValueError("profile must be auto or one of " + ", ".join(usable))
     return prompt, ratio, min(600, max(30, timeout)), kind, duration, resolution, profile
 
 
@@ -450,8 +565,29 @@ def load_env(name: str) -> str:
     return found
 
 
+def load_int_env(name: str, default: int, minimum: int = 1, maximum: int = 64) -> int:
+    raw = load_env(name)
+    if not raw:
+        return default
+    try:
+        return max(minimum, min(maximum, int(raw)))
+    except ValueError:
+        return default
+
+
 PROFILES = [p.strip() for p in (load_env("FLOW_PROFILES") or DEFAULT_PROFILES).split(",") if p.strip()]
 SELECTION = Path(__file__).resolve().parent.parent / "data" / "flow_profiles.json"  # written by app.py
+POOL = FlowPool(
+    max_concurrency=load_int_env("FLOW_MAX_CONCURRENCY", DEFAULT_MAX_CONCURRENCY, 1, 32),
+    max_per_profile=load_int_env("FLOW_MAX_PER_PROFILE", DEFAULT_MAX_PER_PROFILE, 1, 16),
+    max_queue=load_int_env("FLOW_MAX_QUEUE", DEFAULT_MAX_QUEUE, 0, 256),
+)
+
+
+class BridgeServer(ThreadingHTTPServer):
+    daemon_threads = True
+    # Windows SO_REUSEADDR would let a second bridge listen on the same port.
+    allow_reuse_address = os.name != "nt"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -489,19 +625,16 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", ""))
             if not 0 < length <= MAX_BODY:
                 raise ValueError("invalid body size")
-            job = parse_job(json.loads(self.rfile.read(length).decode("utf-8")))
+            allowed = selected_profiles()
+            job = parse_job(json.loads(self.rfile.read(length).decode("utf-8")), allowed=allowed)
         except ValueError as exc:
             return self.reply(400, {"error": str(exc)})
         except Exception as exc:  # noqa: BLE001 - ego-browser unavailable
             return self.reply(503, {"error": f"could not list ego-browser profiles: {exc}"})
-        if not BUSY.acquire(blocking=False):
-            return self.reply(429, {"error": "a Flow generation is already running"})
         try:
-            status, body = run_job(*job)
+            status, body = run_job(*job, allowed=allowed)
         except Exception as exc:  # noqa: BLE001
             status, body = 502, {"error": str(exc)}
-        finally:
-            BUSY.release()
         self.reply(status, body)
 
 
@@ -618,6 +751,65 @@ def selftest() -> None:
             assert generate("x", "1:1", 30, "video", 5, "720p", "a")[2] == outcome, (code, approved)
     finally:
         globals()["run_ego"] = real
+
+    # Parallel scheduling: least-loaded spread across profiles, queueing instead of 429, queue overflow 429.
+    barrier = threading.Barrier(3, timeout=3)
+    picked_profiles: list[str] = []
+    pick_lock = threading.Lock()
+    parallel_pool = FlowPool(max_concurrency=3, max_per_profile=2, max_queue=4)
+
+    def concurrent_stub(*args):
+        with pick_lock:
+            picked_profiles.append(args[-1])
+        barrier.wait()  # proves all 3 jobs run simultaneously
+        return 200, {"ok": True}, "ok"
+
+    results: list[tuple[int, dict]] = []
+    threads = [threading.Thread(
+        target=lambda: results.append(run_job("x", "1:1", 10, "image", None, None, None,
+                                              attempt=concurrent_stub, pool=parallel_pool))
+    ) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert len(results) == 3 and all(s == 200 for s, _ in results)
+    assert sorted(picked_profiles) == ["a", "b", "c"], picked_profiles
+
+    # Queuing when full: 2nd job waits for 1st to finish instead of failing with 429.
+    small_pool = FlowPool(max_concurrency=1, max_per_profile=1, max_queue=1)
+    started = threading.Event()
+    release_first = threading.Event()
+    order: list[str] = []
+
+    def blocking_first(*args):
+        order.append("first-start")
+        started.set()
+        release_first.wait(3)
+        order.append("first-end")
+        return 200, {}, "ok"
+
+    def second_job(*args):
+        order.append("second")
+        return 200, {}, "ok"
+
+    q_results: list[tuple[int, dict]] = []
+    t1 = threading.Thread(target=lambda: q_results.append(
+        run_job("x", "1:1", 10, "image", None, None, "a", attempt=blocking_first, pool=small_pool)))
+    t2 = threading.Thread(target=lambda: q_results.append(
+        run_job("x", "1:1", 10, "image", None, None, "a", attempt=second_job, pool=small_pool)))
+    t1.start()
+    assert started.wait(2)
+    t2.start()
+    time.sleep(0.05)
+    # 3rd job overflows max_queue=1 -> 429
+    overflow = run_job("x", "1:1", 10, "image", None, None, "a", attempt=second_job, pool=small_pool)
+    assert overflow[0] == 429, overflow
+    release_first.set()
+    t1.join(5)
+    t2.join(5)
+    assert order == ["first-start", "first-end", "second"], order
+    assert all(s == 200 for s, _ in q_results), q_results
     print("selftest OK")
 
 
@@ -627,10 +819,9 @@ def main() -> None:
     Handler.token = load_env("FLOW_BRIDGE_TOKEN")
     if not Handler.token:
         sys.exit("FLOW_BRIDGE_TOKEN is empty: set it in the environment or in .env")
-    # Windows SO_REUSEADDR would let a second bridge listen on the same port.
-    ThreadingHTTPServer.allow_reuse_address = os.name != "nt"
-    print(f"flow bridge listening on http://{HOST}:{PORT}")
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    print(f"flow bridge listening on http://{HOST}:{PORT} "
+          f"(concurrency={POOL.max_concurrency}, per_profile={POOL.max_per_profile}, queue={POOL.max_queue})")
+    BridgeServer((HOST, PORT), Handler).serve_forever()
 
 
 if __name__ == "__main__":
