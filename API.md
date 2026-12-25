@@ -110,7 +110,7 @@ Cần xác thực. Với hai model Google Flow (`flow-image`, `flow-video`), ser
 | `timeout` | `int \| null` | `240` | Thời gian chờ tối đa (giây, từ `10` đến `600`). |
 | `profile` | `string \| null` | `null` (`"auto"`) | **Chỉ dùng cho `flow-image`**. `"auto"` / bỏ trống để tự chọn & tự đổi profile khi hết tín dụng/chưa đăng nhập; hoặc truyền đúng tên một profile đang bật (lấy từ `GET /v1/models`). |
 | `async` | `bool` | `false` | **Chỉ dùng cho `muse-image*`**. Nếu `true`, trả HTTP `202` kèm `task_id` để poll tại `/v1/images/tasks/{id}`. `flow-image` trả `400`. |
-| `images` | `array \| null` | `null` | Danh sách URL công khai hoặc Data URL (`data:image/...;base64,...`) làm ảnh tham chiếu (bí danh: `reference_images`, `image_urls`, `character_images`). `muse-image*` nhận tối đa 10 tư liệu; `flow-image` nhận tối đa **4 ảnh** (`png`/`jpeg`/`webp`/`gif`/`heic`/`heif`/`avif`, 20 MiB/ảnh, tổng 50 MiB; trả `400` nếu kèm video/audio/PDF). |
+| `images` | `array \| null` | `null` | Danh sách URL công khai hoặc Data URL (`data:image/...;base64,...`, `data:video/...;base64,...`) làm tư liệu tham chiếu (bí danh: `reference_images`, `image_urls`, `character_images`, `videos`). `muse-image*` nhận tối đa 10 tư liệu; `flow-image` nhận tối đa **4 tệp ảnh/video** (`png`/`jpeg`/`webp`/`gif`/`heic`/`heif`/`avif`/`mp4`/`mov`/`m4v`/`3gp`/`avi`/`webm`, 40 MiB/tệp, tổng 100 MiB; trả `400` nếu kèm audio/PDF). |
 | `extra` | `string \| null` | `null` | Ghi chú bổ sung cho prompt (chỉ `muse-image*`). |
 
 #### Response (`200 OK` — Sync)
@@ -136,7 +136,7 @@ Khi `response_format: "url"`:
 
 ### `POST /v1/images/edits` (Muse & Google Flow)
 Chấp nhận cả `multipart/form-data` (trường file `image` / `image[]`, có thể lặp nhiều lần; hỗ trợ thêm `profile`, `output_format`, `output_compression`, `background`) lẫn `application/json`. Trả cùng cấu trúc JSON như `/v1/images/generations`.
-- Với `model: "flow-image"`: chỉ nhận ảnh tham chiếu (tối đa **4 ảnh**, 20 MiB/ảnh, tổng 50 MiB; không hỗ trợ `async: true`, không nhận video/audio/PDF).
+- Với `model: "flow-image"`: hỗ trợ cả **ảnh và video tham chiếu** (tối đa **4 tệp**, 40 MiB/tệp, tổng 100 MiB; không hỗ trợ `async: true`, không nhận audio/PDF).
 
 ```bash
 # Tạo ảnh không nền (transparent PNG) bằng Google Flow Nano Banana 3
@@ -185,10 +185,10 @@ Cả **`flow-video`** lẫn **`muse-video` / `muse-video-2.0`** đều chạy th
 | `duration` | `int \| null` | Số nguyên **`3` đến `10`** (mặc định `5`) | `4` đến `30` giây |
 | `size` | `string \| null` | `16:9`, `9:16`, `360p`, `720p`, `1280x720`, `720x1280`, `640x360`, `360x640` (mặc định `16:9`, `720p`) | `21:9`, `16:9`, `4:3`, `1:1`, `3:4`, `9:16` hoặc `WxH` |
 | `aspect_ratio` | `string \| null` | `"16:9"` hoặc `"9:16"` | 1 trong 6 tỉ lệ trên |
-| `resolution` | `string \| null` | `"360p"` hoặc `"720p"` (mặc định `"720p"`) | Mặc định 720p |
+| `resolution` | `string \| null` | `"360p"` (`1 cr/s`) hoặc `"720p"` (`3 cr/s`, mặc định `"720p"`). Credit chỉ áp dụng cho `flow-video`, không chặn `flow-image`. | Mặc định 720p |
 | `profile` | `string \| null` | `"auto"` / bỏ trống hoặc tên profile đang bật | Bỏ qua |
 | `timeout` | `int \| null` | `10–600` giây (mặc định `600`) | `10–600` giây (mặc định `600`) |
-| `images` / `videos` / `audios` / `files` | `array \| null` | Hỗ trợ tối đa **4 ảnh tham chiếu** qua `images` (`png`/`jpeg`/`webp`/`gif`/`heic`/`heif`/`avif`, 20 MiB/ảnh, tổng 50 MiB). Video/audio/tài liệu trả `400`. | Hỗ trợ tối đa 10 tư liệu (40 MiB/file, tổng 100 MiB) |
+| `images` / `videos` / `audios` / `files` | `array \| null` | Hỗ trợ tối đa **4 ảnh hoặc video tham chiếu** qua `images` / `videos` / `files` (`png`/`jpeg`/`webp`/`gif`/`heic`/`heif`/`avif`, `mp4`/`mov`/`m4v`/`webm`/`3gp`/`avi`, 40 MiB/tệp, tổng 100 MiB). Audio/tài liệu trả `400`. | Hỗ trợ tối đa 10 tư liệu (40 MiB/file, tổng 100 MiB) |
 | `video_mode` | `string \| null` | Không dùng | `"edit"` hoặc `"extend"` |
 
 #### Response (`200 OK`)
@@ -266,17 +266,31 @@ Có 2 cách:
 ## 6. Quản lý Profile Google Flow (Admin API)
 
 ### `GET /admin/flow/profiles`
-Trả về danh sách trực tiếp tất cả profile từ `ego-browser` cùng trạng thái đã tick chọn:
+Trả về danh sách trực tiếp tất cả profile từ `ego-browser` cùng trạng thái đã tick chọn và số credit Google Flow mới nhất (tự kiểm tra khi bridge nạp ego và sau mỗi lần tạo video):
 ```json
 {
   "profiles": [
-    {"id": "prof-1", "name": "flow_01", "isDefault": false, "selected": true, "missing": false},
+    {
+      "id": "prof-1",
+      "name": "flow_01",
+      "isDefault": false,
+      "selected": true,
+      "missing": false,
+      "credits": 50,
+      "credits_limit": 50,
+      "credits_reset_at": 1798250000,
+      "credits_checked_at": 1798200000,
+      "credits_error": null
+    },
     {"id": "prof-2", "name": "flow_02", "isDefault": false, "selected": false, "missing": false},
     {"id": "prof-0", "name": "Default", "isDefault": true, "selected": false, "missing": false}
   ]
 }
 ```
 *(Profile mặc định `isDefault: true` không bao giờ được chọn làm profile Flow.)*
+
+### `POST /admin/flow/credits`
+Chủ động kiểm tra lại số dư credit hiện tại của các profile Flow đang được chọn trên `ego-browser` và trả về danh sách `profiles` đã cập nhật. *(Credit chỉ chặn `flow-video` theo mức `360p = 1 cr/s`, `720p = 3 cr/s`; không bao giờ chặn `flow-image`.)*
 
 ### `PUT /admin/flow/profiles`
 Cập nhật danh sách profile ID được phép dùng cho `flow-image` và `flow-video` (lưu vào `data/flow_profiles.json`):
@@ -345,7 +359,7 @@ def generate_flow_video(
         "profile": profile,
     }
     if images:
-        body["images"] = images  # tối đa 4 ảnh tham chiếu (URL công khai hoặc data URL)
+        body["images"] = images  # tối đa 4 ảnh/video tham chiếu (URL công khai hoặc data URL)
     create = requests.post(
         f"{BASE_URL}/v1/videos",
         headers=HEADERS,

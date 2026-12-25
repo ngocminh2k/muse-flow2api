@@ -90,12 +90,13 @@ const MAX_REFS = 10
 const MAX_REF_BYTES = 40 * 1024 * 1024
 const MAX_REF_TOTAL_BYTES = 100 * 1024 * 1024
 const FLOW_MAX_REFS = 4
-const FLOW_MAX_REF_BYTES = 20 * 1024 * 1024
-const FLOW_MAX_REF_TOTAL_BYTES = 50 * 1024 * 1024
+const FLOW_MAX_REF_BYTES = 40 * 1024 * 1024
+const FLOW_MAX_REF_TOTAL_BYTES = 100 * 1024 * 1024
 
 const REF_ACCEPT =
   "image/*,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,audio/mpeg,audio/wav,audio/mp4,audio/ogg,audio/flac,audio/aac,.mp3,.wav,.m4a,.ogg,.flac,.aac,application/pdf,.pdf"
-const FLOW_REF_ACCEPT = "image/*,.png,.jpg,.jpeg,.webp,.gif,.heic,.heif,.avif"
+const FLOW_REF_ACCEPT =
+  "image/*,.png,.jpg,.jpeg,.webp,.gif,.heic,.heif,.avif,video/mp4,video/quicktime,video/webm,video/3gpp,.mp4,.mov,.m4v,.webm,.3gp"
 
 const VIDEO_RATIOS = [
   { val: "16:9", box: "w-6 h-3.5" },
@@ -282,8 +283,8 @@ export function PlaygroundTab({
   const pickEngine = (v: Engine) => {
     if (v === "flow") {
       setFlow({ ratio: ratio === "9:16" ? "9:16" : "16:9", duration: "5", resolution: "360p" })
-      setUrlKind("image")
-      const filtered = refs.filter((r) => r.kind === "image").slice(0, FLOW_MAX_REFS)
+      if (urlKind !== "image" && urlKind !== "video") setUrlKind("image")
+      const filtered = refs.filter((r) => r.kind === "image" || r.kind === "video").slice(0, FLOW_MAX_REFS)
       if (filtered.length !== refs.length) {
         setRefs(filtered)
         toast.info(tr("studio_toast_flow_refs_trimmed", { n: FLOW_MAX_REFS }))
@@ -399,7 +400,7 @@ export function PlaygroundTab({
 
     Array.from(files).forEach((file) => {
       const kind = detectRefKindFromMimeOrName(file.type, file.name)
-      if (!kind || (isFlow && kind !== "image")) {
+      if (!kind || (isFlow && kind !== "image" && kind !== "video")) {
         if (!warnedType) {
           toast.error(tr(isFlow ? "studio_toast_flow_image_only" : "studio_toast_ref_type"))
           warnedType = true
@@ -462,8 +463,8 @@ export function PlaygroundTab({
       toast.error(tr("studio_toast_ref_limit", { n: curMaxRefs }))
       return
     }
-    const guessed = detectRefKindFromMimeOrName("", clean) || (isFlow ? "image" : urlKind)
-    if (isFlow && guessed !== "image") {
+    const guessed = detectRefKindFromMimeOrName("", clean) || urlKind
+    if (isFlow && guessed !== "image" && guessed !== "video") {
       toast.error(tr("studio_toast_flow_image_only"))
       return
     }
@@ -511,10 +512,7 @@ export function PlaygroundTab({
         },
       ])
       setMode(targetMode)
-      // Flow supports reference images (both image & video modes), but not reference videos.
-      if (refKind !== "image") {
-        setEngine("muse")
-      }
+      // Flow supports both reference images and reference videos in image & video modes.
       if (targetMode === "video" && nextVideoMode) {
         setVideoMode(nextVideoMode)
       }
@@ -556,9 +554,11 @@ export function PlaygroundTab({
 
     const t0 = Date.now()
     const runMode = mode
-    const sentRefs = isFlow ? refs.filter((r) => r.kind === "image").slice(0, FLOW_MAX_REFS) : refs
+    const sentRefs = isFlow
+      ? refs.filter((r) => r.kind === "image" || r.kind === "video").slice(0, FLOW_MAX_REFS)
+      : refs
     const imagesPayload = sentRefs.filter((r) => r.kind === "image").map((r) => ({ url: r.url }))
-    const videosPayload = isFlow ? [] : sentRefs.filter((r) => r.kind === "video").map((r) => ({ url: r.url }))
+    const videosPayload = sentRefs.filter((r) => r.kind === "video").map((r) => ({ url: r.url }))
     const audiosPayload = isFlow ? [] : sentRefs.filter((r) => r.kind === "audio").map((r) => ({ url: r.url }))
     const filesPayload = isFlow ? [] : sentRefs.filter((r) => r.kind === "document").map((r) => ({ url: r.url }))
 
@@ -875,6 +875,15 @@ export function PlaygroundTab({
                       </SelectContent>
                     </Select>
                   </div>
+                  {isFlowVideo && (
+                    <p className="col-span-full text-[11px] font-mono text-muted-foreground">
+                      {tr("studio_flow_video_cost", {
+                        cost: durationNum * (curResolution === "360p" ? 1 : 3),
+                        rate: curResolution === "360p" ? 1 : 3,
+                        res: curResolution,
+                      })}
+                    </p>
+                  )}
                   {flowError && (
                     <p className="col-span-full text-[11px] text-destructive">
                       {tr("flow_accounts_unavailable")}: {flowError}
@@ -979,19 +988,17 @@ export function PlaygroundTab({
 
                   {urlOpen && (
                     <div className="flex items-center gap-1.5" data-testid="studio-url-bar">
-                      {!isFlow && (
-                        <Select value={urlKind} onValueChange={(v) => setUrlKind(v as RefKind)}>
-                          <SelectTrigger size="sm" className="h-8 w-[88px] shrink-0 text-xs">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="image">{tr("studio_ref_kind_image")}</SelectItem>
-                            <SelectItem value="video">{tr("studio_ref_kind_video")}</SelectItem>
-                            <SelectItem value="audio">{tr("studio_ref_kind_audio")}</SelectItem>
-                            <SelectItem value="document">{tr("studio_ref_kind_doc")}</SelectItem>
-                          </SelectContent>
-                        </Select>
-                      )}
+                      <Select value={urlKind} onValueChange={(v) => setUrlKind(v as RefKind)}>
+                        <SelectTrigger size="sm" className="h-8 w-[88px] shrink-0 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="image">{tr("studio_ref_kind_image")}</SelectItem>
+                          <SelectItem value="video">{tr("studio_ref_kind_video")}</SelectItem>
+                          {!isFlow && <SelectItem value="audio">{tr("studio_ref_kind_audio")}</SelectItem>}
+                          {!isFlow && <SelectItem value="document">{tr("studio_ref_kind_doc")}</SelectItem>}
+                        </SelectContent>
+                      </Select>
                       <Input
                         value={urlInput}
                         onChange={(e) => setUrlInput(e.target.value)}

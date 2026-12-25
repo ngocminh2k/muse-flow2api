@@ -519,9 +519,9 @@ MODELS = [
     {"id": "muse-video-2.0", "object": "model", "owned_by": "muse",
      "description": "Muse Video 2: 4 to 30s, 6 aspect ratios, native synced audio, edit and extend"},
     {"id": "flow-image", "object": "model", "owned_by": "google", "profiles": [],
-     "description": "Google Flow: one image (text-to-image or up to 4 reference images) via the host bridge (tools/flow_bridge.py)"},
+     "description": "Google Flow: one image (text-to-image or up to 4 reference images/videos) via the host bridge (tools/flow_bridge.py)"},
     {"id": "flow-video", "object": "model", "owned_by": "google", "profiles": [],
-     "description": "Google Flow: one video (text-to-video or up to 4 reference images, spends Flow credits) via the host bridge"},
+     "description": "Google Flow: one video (3-10s, 360p=1cr/s, 720p=3cr/s, up to 4 reference images/videos) via the host bridge (tools/flow_bridge.py)"},
 ]
 
 # Downstream tools (Codex / Cline / other clients) pass OpenAI or Anthropic model names;
@@ -2962,23 +2962,23 @@ def _flow_profile(value: str | None) -> str | None:
 
 
 FLOW_MAX_REFERENCE_IMAGES = 4
-FLOW_MAX_REFERENCE_IMAGE_BYTES = 20 * 1024 * 1024
-FLOW_MAX_REFERENCE_TOTAL_BYTES = 50 * 1024 * 1024
+FLOW_MAX_REFERENCE_IMAGE_BYTES = 40 * 1024 * 1024
+FLOW_MAX_REFERENCE_TOTAL_BYTES = 100 * 1024 * 1024
 
 
 def _prepare_flow_reference_images(images: list[str]) -> list[str]:
-    """Validate reference images for Google Flow: images only, max 4, size capped, SSRF-safe."""
+    """Validate reference media for Google Flow: images & videos, max 4, size capped, SSRF-safe."""
     if not images:
         return []
     if len(images) > FLOW_MAX_REFERENCE_IMAGES:
         raise HTTPException(
-            400, f"Google Flow supports at most {FLOW_MAX_REFERENCE_IMAGES} reference images (got {len(images)})")
+            400, f"Google Flow supports at most {FLOW_MAX_REFERENCE_IMAGES} reference files (got {len(images)})")
     prepared = _prepare_reference_images(images)
     kinds = _reference_kinds(prepared)
-    unsupported = sorted({k for k in kinds if k != "image"})
+    unsupported = sorted({k for k in kinds if k not in ("image", "video")})
     if unsupported:
         raise HTTPException(
-            400, f"Google Flow only supports image references (got {', '.join(unsupported)})")
+            400, f"Google Flow only supports image and video references (got {', '.join(unsupported)})")
     mib = 1024 * 1024
     total_bytes = 0
     for idx, data_url in enumerate(prepared):
@@ -2990,7 +2990,7 @@ def _prepare_flow_reference_images(images: list[str]) -> list[str]:
         total_bytes += raw_len
         if total_bytes > FLOW_MAX_REFERENCE_TOTAL_BYTES:
             raise HTTPException(
-                400, f"Total reference image size exceeds Google Flow's {FLOW_MAX_REFERENCE_TOTAL_BYTES // mib} MiB limit")
+                400, f"Total reference media size exceeds Google Flow's {FLOW_MAX_REFERENCE_TOTAL_BYTES // mib} MiB limit")
     return prepared
 
 
@@ -5017,6 +5017,31 @@ class FlowProfilesRequest(BaseModel):
 @app.get("/admin/flow/profiles")
 def admin_get_flow_profiles(_=Depends(auth)):
     return {"profiles": _flow_profiles()}
+
+
+@app.post("/admin/flow/credits")
+async def admin_check_flow_credits(_=Depends(auth)):
+    """Trigger live Google Flow credit check across selected ego-browser profiles."""
+    def _do():
+        token = os.environ.get("FLOW_BRIDGE_TOKEN", "").strip()
+        hint = "start tools/flow_bridge.py on the host and set FLOW_BRIDGE_TOKEN"
+        if not token:
+            raise HTTPException(503, f"Flow bridge token is missing: {hint}")
+        url = (os.environ.get("FLOW_BRIDGE_URL") or "http://host.docker.internal:18701/generate").rsplit("/", 1)[0] + "/profiles/check-credits"
+        req = urllib.request.Request(url, data=b"{}", headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=90) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = str(json.load(exc)["error"])
+            except (ValueError, KeyError, TypeError):
+                detail = f"HTTP {exc.code}"
+            raise HTTPException(503, f"Flow credit check failed: {detail}") from exc
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(503, f"Flow bridge unreachable: {hint} ({exc})") from exc
+    return await _run_flow_thread(_do)
 
 
 @app.put("/admin/flow/profiles")

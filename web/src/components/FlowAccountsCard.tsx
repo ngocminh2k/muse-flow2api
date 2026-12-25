@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { RefreshCw } from "lucide-react"
+import { Coins, RefreshCw } from "lucide-react"
 import { toast } from "sonner"
 import { InfoHint } from "@/components/InfoHint"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -15,6 +16,11 @@ interface FlowProfile {
   isDefault: boolean
   selected: boolean
   missing: boolean
+  credits?: number | null
+  credits_limit?: number | null
+  credits_reset_at?: number | null
+  credits_checked_at?: number | null
+  credits_error?: string | null
 }
 
 interface FlowAccountsCardProps {
@@ -27,6 +33,7 @@ export function FlowAccountsCard({ api, lang, tr }: FlowAccountsCardProps) {
   const [profiles, setProfiles] = useState<FlowProfile[] | null>(null)
   const [error, setError] = useState("")
   const [busy, setBusy] = useState(false)
+  const [checkingCredits, setCheckingCredits] = useState(false)
   const seq = useRef(0) // a slow poll must not overwrite a newer answer
 
   const request = useCallback(
@@ -46,6 +53,22 @@ export function FlowAccountsCard({ api, lang, tr }: FlowAccountsCardProps) {
       setError(err instanceof Error ? err.message : "Error")
     })
   }, [request])
+
+  const checkCredits = async () => {
+    setCheckingCredits(true)
+    try {
+      const mine = ++seq.current
+      const res = await api<{ profiles: FlowProfile[] }>("/admin/flow/credits", { method: "POST" })
+      if (mine !== seq.current) return
+      setProfiles(res.profiles)
+      setError("")
+      toast.success(tr("flow_credits_checked"))
+    } catch (err) {
+      toast.error(err instanceof Error ? translateServerMessage(err.message, lang) : "Error")
+    } finally {
+      setCheckingCredits(false)
+    }
+  }
 
   // The card only exists while its tab is open: reload on open, on focus and every 15s.
   useEffect(() => {
@@ -75,15 +98,27 @@ export function FlowAccountsCard({ api, lang, tr }: FlowAccountsCardProps) {
 
   return (
     <Card data-testid="flow-accounts">
-      <CardHeader className="flex flex-row items-center justify-between">
+      <CardHeader className="flex flex-row items-center justify-between gap-2">
         <CardTitle className="flex items-center gap-2 text-sm">
           {tr("flow_accounts_title")}
           <InfoHint text={tr("flow_accounts_hint")} />
         </CardTitle>
-        <Button type="button" variant="ghost" size="xs" onClick={refresh}>
-          <RefreshCw className="size-3" />
-          {tr("flow_accounts_refresh")}
-        </Button>
+        <div className="flex items-center gap-1.5">
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={checkingCredits || !profiles?.some((p) => p.selected && !p.missing)}
+            onClick={() => void checkCredits()}
+          >
+            <Coins className={`size-3 ${checkingCredits ? "animate-spin" : ""}`} />
+            {tr("flow_accounts_check_credits")}
+          </Button>
+          <Button type="button" variant="ghost" size="xs" onClick={refresh}>
+            <RefreshCw className="size-3" />
+            {tr("flow_accounts_refresh")}
+          </Button>
+        </div>
       </CardHeader>
       <CardContent className="space-y-2 text-xs">
         {error && (
@@ -99,7 +134,25 @@ export function FlowAccountsCard({ api, lang, tr }: FlowAccountsCardProps) {
                 disabled={busy || p.isDefault || !p.id}
                 onCheckedChange={(v) => p.id && void toggle(p.id, v === true)}
               />
-              {p.name}
+              <span>{p.name}</span>
+              {typeof p.credits === "number" && (
+                <Badge
+                  variant={p.credits <= 0 ? "destructive" : p.credits < 15 ? "warning" : "success"}
+                  className="font-mono text-[10px] px-1.5 py-0"
+                  title={
+                    p.credits_limit
+                      ? `${p.credits}/${p.credits_limit} credits (video: 360p=1cr/s, 720p=3cr/s)`
+                      : `${p.credits} credits`
+                  }
+                >
+                  {p.credits} cr
+                </Badge>
+              )}
+              {p.credits == null && p.credits_error && !p.isDefault && !p.missing && (
+                <Badge variant="warning" className="font-sans text-[10px] px-1.5 py-0" title={p.credits_error}>
+                  {p.credits_error}
+                </Badge>
+              )}
               {p.isDefault && <span className="font-sans text-muted-foreground">({tr("flow_accounts_default")})</span>}
               {p.missing && <span className="font-sans text-destructive">({tr("flow_accounts_missing")})</span>}
             </label>

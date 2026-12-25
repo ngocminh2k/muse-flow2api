@@ -37,9 +37,9 @@ RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4")
 VIDEO_RATIOS = ("16:9", "9:16")
 MAX_PROMPT = 4000
 MAX_REF_IMAGES = 4
-MAX_REF_IMAGE_BYTES = 20 * 1024 * 1024
-MAX_REF_TOTAL_BYTES = 50 * 1024 * 1024
-MAX_BODY = 80 * 1024 * 1024
+MAX_REF_IMAGE_BYTES = 40 * 1024 * 1024
+MAX_REF_TOTAL_BYTES = 100 * 1024 * 1024
+MAX_BODY = 160 * 1024 * 1024
 REF_IMAGE_MIMES = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
@@ -49,6 +49,15 @@ REF_IMAGE_MIMES = {
     "image/heif": ".heif",
     "image/avif": ".avif",
 }
+REF_VIDEO_MIMES = {
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/x-m4v": ".m4v",
+    "video/3gpp": ".3gp",
+    "video/x-msvideo": ".avi",
+    "video/webm": ".webm",
+}
+REF_MEDIA_MIMES = {**REF_IMAGE_MIMES, **REF_VIDEO_MIMES}
 DEFAULT_PROFILES = "flow_01,flow_02,flow_03"
 DEFAULT_MAX_CONCURRENCY = 4
 DEFAULT_MAX_PER_PROFILE = 2
@@ -112,6 +121,51 @@ async function ensureComposer(forceHome) {
   }
 }
 
+async function fetchCredits() {
+  try {
+    return await page.evaluate(async () => {
+      const wiz = window.WIZ_global_data || {};
+      if (!wiz.SNlM0e) return null;
+      const body = new URLSearchParams();
+      body.set("f.req", JSON.stringify([[["nzlxg", "[]", null, "generic"]]]));
+      body.set("at", wiz.SNlM0e);
+      const url = `/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=nzlxg&source-path=%2F&bl=${encodeURIComponent(wiz.cfb2h || "")}&f.sid=${encodeURIComponent(wiz.FdrFJe || "")}&hl=en&rt=c`;
+      const res = await fetch(url, { method: "POST", credentials: "include", body });
+      if (!res.ok) return null;
+      const txt = await res.text();
+      const m = txt.match(/\["wrb\.fr","nzlxg","((?:\\.|[^"\\])*)"/);
+      if (!m) return null;
+      const arr = JSON.parse(JSON.parse('"' + m[1] + '"'));
+      if (!Array.isArray(arr)) return null;
+      const remaining = typeof arr[0] === "number" ? arr[0] : (typeof arr[5] === "number" ? arr[5] : null);
+      const limit = typeof arr[5] === "number" ? arr[5] : null;
+      const resetAt = Array.isArray(arr[6]) && typeof arr[6][0] === "number" ? arr[6][0] : null;
+      return remaining === null ? null : { remaining, limit, reset_at: resetAt };
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function dismissMediaConsentDialog() {
+  try {
+    return await page.evaluate(() => {
+      const btns = [...document.querySelectorAll("mat-dialog-container button, [role='dialog'] button")];
+      if (!btns.length) return false;
+      const target =
+        btns.find((b) => /do not show again|không hiển thị lại/i.test(b.innerText || "")) ||
+        btns.find((b) => /i agree|tôi đồng ý|^agree$|^đồng ý$/i.test((b.innerText || "").trim()));
+      if (target) {
+        target.click();
+        return true;
+      }
+      return false;
+    });
+  } catch {
+    return false;
+  }
+}
+
 async function runOne(job) {
   let approved = false, credits = null, reply = "";
   const KIND = job.kind;
@@ -120,9 +174,23 @@ async function runOne(job) {
   const OUT = job.out;
   const REF_FILES = job.refFiles || [];
   const TIMEOUT = job.timeout || 240;
+  const REQUIRED_CREDITS = typeof job.requiredCredits === "number" ? job.requiredCredits : 0;
   const deadline = Date.now() + TIMEOUT * 1000;
   try {
     await ensureComposer(!!job.reset);
+    if (KIND === "video" && REQUIRED_CREDITS > 0) {
+      const creditInfo = await fetchCredits();
+      if (creditInfo && typeof creditInfo.remaining === "number" && creditInfo.remaining < REQUIRED_CREDITS) {
+        return {
+          error: `Not enough Flow credits (${creditInfo.remaining} available, need ${REQUIRED_CREDITS})`,
+          code: "no_credits",
+          reply: `You don't have enough credits (${creditInfo.remaining} < ${REQUIRED_CREDITS}).`,
+          creditInfo,
+          credits: null,
+          approved: false,
+        };
+      }
+    }
     if (REF_FILES.length > 0) {
       const uploadBtn = 'loc=css:button.add-ingredient-button';
       try {
@@ -137,26 +205,49 @@ async function runOne(job) {
       if (uploadReceipt && uploadReceipt.dialog) {
         await page.acceptDialog().catch(() => {});
       }
-      try {
-        await page.waitForFunction((expected) => {
-          const chips = [...document.querySelectorAll("flow-static-image-chip img.chip-image")];
-          if (chips.length < expected) return false;
-          if (!chips.every((img) => img.complete && img.naturalWidth > 0)) return false;
+      // First-time video upload pops a "Rights to use this video" Material dialog.
+      await sleep(700);
+      await dismissMediaConsentDialog();
+      const hasVideoRef = REF_FILES.some((f) => /\.(mp4|mov|m4v|3gp|avi|webm)$/i.test(f));
+      const waitUploadMs = hasVideoRef ? 60000 : 30000;
+      const uploadDeadline = Date.now() + waitUploadMs;
+      let attached = false;
+      while (Date.now() < uploadDeadline) {
+        await dismissMediaConsentDialog();
+        attached = await page.evaluate((expected) => {
+          const imgChips = [...document.querySelectorAll("flow-static-image-chip img.chip-image")];
+          const vidChips = [...document.querySelectorAll("flow-static-video-chip video.chip-video")];
+          if (imgChips.length + vidChips.length < expected) return false;
+          if (!imgChips.every((img) => img.complete && img.naturalWidth > 0)) return false;
+          if (!vidChips.every((vid) => vid.readyState >= 1 || !!(vid.src || vid.currentSrc))) return false;
           const bar = document.querySelector("flow-ingredient-bar");
           if (bar && bar.querySelector('mat-spinner, mat-progress-spinner, [role="progressbar"]')) return false;
           return true;
-        }, REF_FILES.length, { timeout: 30000 });
-      } catch {
-        fail("error", "Timed out waiting for reference images to attach in Flow");
+        }, REF_FILES.length);
+        if (attached) break;
+        await sleep(500);
+      }
+      if (!attached) {
+        fail("error", "Timed out waiting for reference files to attach in Flow");
       }
       await sleep(500);
     }
     await page.click(box);
     await page.keyboard.insertText(TEXT);
     const before = await page.evaluate(() => [...document.images].map((i) => i.src));
+    const beforeState = await page.evaluate(() => {
+      const norm = (s) => (s || "").normalize("NFC").replace(/\u2019/g, "'").trim();
+      return {
+        path: location.pathname,
+        a2uiCount: document.querySelectorAll("flow-chat-feed flow-a2ui-message-renderer").length,
+        tileCount: document.querySelectorAll("flow-video-tile").length,
+        videos: [...document.querySelectorAll("flow-video-tile video")].map((v) => v.currentSrc || v.src).filter(Boolean),
+        tail: norm(document.body.innerText).slice(-600),
+      };
+    });
     await page.click('loc=css:button[aria-label="Start generation"], button[aria-label="Bắt đầu tạo"]');
     const tail = async () => " | page: " + await page.evaluate(() => document.body.innerText.slice(-300));
-    const probe = () => page.evaluate(() => {
+    const probe = () => page.evaluate(({ path, a2uiCount, tileCount, tail: prevTail }) => {
       if (!location.pathname.includes("/project/")) return null;
       const norm = (s) => (s || "").normalize("NFC").replace(/\u2019/g, "'").trim();
       const labels = [...document.querySelectorAll("button[aria-label]")]
@@ -169,39 +260,55 @@ async function runOne(job) {
         const nodes = [...feedEl.querySelectorAll(
           "flow-model-message, [class*='model'], [class*='assistant'], .markdown, p"
         )].map((n) => norm(n.innerText)).filter(Boolean);
-        fallbackReply = nodes.at(-1) || norm(feedEl.innerText).slice(-500);
+        fallbackReply = nodes.at(-1) || norm(feedEl.innerText).slice(-600);
       }
-      const pageTail = norm(document.body.innerText).slice(-450);
-      const limitHint = /giới hạn|hạn mức|còn 0 lượt|còn 0 ảnh|hết lượt tạo|chuyển sang.*nano banana|switch to.*nano banana|daily limit|usage limit|reached.*limit|0 images left|daily image generation quota/i.test(pageTail);
+      const pageTail = norm(document.body.innerText).slice(-600);
+      const isNewProject = location.pathname !== path;
+      const newParts = [];
+      if (a2uiReplies.length > a2uiCount) newParts.push(a2uiReplies.slice(a2uiCount).join(" "));
+      if (isNewProject || pageTail !== prevTail) newParts.push(fallbackReply, pageTail);
+      const newText = newParts.filter(Boolean).join(" ");
+      const limitHint = /giới hạn|hạn mức|còn 0 lượt|còn 0 ảnh|hết lượt tạo|chuyển sang.*nano banana|switch to.*nano banana|daily limit|usage limit|reached.*limit|0 images left|daily image generation quota/i.test(newText);
       const group = [...document.querySelectorAll('[role="radiogroup"], mat-radio-group')]
         .find((g) => /Từ chối|\bReject\b/.test(norm(g.innerText)));
       let el = group;
       for (let i = 0; i < 3 && el?.parentElement && !/tín dụng|credit/i.test(norm(el.innerText)); i++) el = el.parentElement;
       const tiles = [...document.querySelectorAll("flow-video-tile")];
+      const newTiles = isNewProject ? tiles.length : Math.max(0, tiles.length - tileCount);
+      const hasStop = labels.some((l) => l === "Stop" || l === "Dừng");
       return {
-        idle: labels.some((l) => l === "Start generation" || l === "Bắt đầu tạo") &&
-          !labels.some((l) => l === "Stop" || l === "Dừng"),
+        idle: labels.some((l) => l === "Start generation" || l === "Bắt đầu tạo") && !hasStop,
+        hasStop,
         reply: a2uiReplies.at(-1) || fallbackReply || (limitHint ? pageTail : ""),
         limitHint,
         question: el ? norm(el.innerText) : null,
         vi: !!group && norm(group.innerText).includes("Từ chối"),
-        tiles: tiles.length,
+        tiles: newTiles,
         tileText: norm(tiles.map((t) => t.innerText).join(" ")),
-        thumbnail: !!document.querySelector("flow-video-tile img.thumbnail"),
+        thumbnail: !!document.querySelector("flow-a2ui-message-renderer flow-video-tile img.thumbnail, flow-video-tile img.thumbnail"),
       };
-    });
+    }, beforeState);
     const grace = KIND === "video" ? 15000 : 12000;
     let idleSince = null;
-    const playerSrc = () => page.evaluate(() => {
-      const url = document.querySelector("flow-video-tile video")?.currentSrc;
-      return url && url.startsWith("https://flow.google.com/asb/") ? url : null;
-    });
+    const playerSrc = () => page.evaluate((beforeVideos) => {
+      const vids = [
+        ...document.querySelectorAll("flow-a2ui-message-renderer flow-video-tile video"),
+        ...document.querySelectorAll("flow-video-tile video"),
+      ];
+      for (let i = vids.length - 1; i >= 0; i--) {
+        const url = vids[i]?.currentSrc;
+        if (url && url.startsWith("https://flow.google.com/asb/") && !beforeVideos.includes(url)) return url;
+      }
+      return null;
+    }, beforeState.videos);
     const findVideo = async () => {
       const playing = await playerSrc();
       if (playing) return playing;
       const at = await page.evaluate(() => {
         if (!location.pathname.includes("/project/")) return null;
-        const tile = document.querySelector("flow-video-tile img.thumbnail")?.closest("flow-video-tile");
+        const a2uiThumbs = [...document.querySelectorAll("flow-a2ui-message-renderer flow-video-tile img.thumbnail")];
+        const allThumbs = a2uiThumbs.length ? a2uiThumbs : [...document.querySelectorAll("flow-video-tile img.thumbnail")];
+        const tile = allThumbs.at(-1)?.closest("flow-video-tile");
         if (!tile) return null;
         tile.scrollIntoView({ block: "center" });
         const r = tile.getBoundingClientRect();
@@ -252,12 +359,13 @@ async function runOne(job) {
         }
         const src = await (KIND === "video" ? findVideo() : findImage(false));
         if (src) return src;
-        if (!state.idle) { idleSince = null; continue; }
-        if (state.limitHint && !approved && !state.tiles) {
+        const hasPendingVideo = KIND === "video" && (approved || state.tiles > 0);
+        if (state.limitHint && !state.hasStop && !hasPendingVideo) {
           fail("declined", "Flow model limit reached");
         }
+        if (!state.idle) { idleSince = null; continue; }
         idleSince ??= Date.now();
-        if (Date.now() - idleSince < grace || state.thumbnail) continue;
+        if (Date.now() - idleSince < grace || (KIND === "video" && state.thumbnail)) continue;
         if (KIND === "image" && REF_FILES.length > 0) {
           const loose = await findImage(true);
           if (loose) return loose;
@@ -281,7 +389,8 @@ async function runOne(job) {
       } finally {
         await p2.close().catch(() => {});
       }
-      return { mime: "video/mp4", credits };
+      const creditInfo = await fetchCredits();
+      return { mime: "video/mp4", credits, creditInfo };
     }
     const fullSrc = src.replace(/=s\d+[^/]*$/, "=s0");
     const dataUrl = await page.evaluate(async ({ primary, fallback }) => {
@@ -312,12 +421,14 @@ async function runOne(job) {
   }
 }
 
+let bootCredits = null;
 try {
   const profile = (await profiles()).find((p) => p.name === PROFILE && !p.isDefault);
   if (!profile) fail("no_profile", "ego-browser profile not found: " + PROFILE);
   task = await createTaskSpace(SPACE, { profileId: profile.id });
   page = task.page("p1");
   await ensureComposer(true);
+  bootCredits = await fetchCredits();
 } catch (err) {
   if (task) await task.finish({ keep: [] }).catch(() => {});
   await fs.writeFile(PORT_FILE, JSON.stringify({
@@ -342,6 +453,12 @@ const srv = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ ok: true }));
     return;
   }
+  if (body.op === "credits") {
+    const creditInfo = await fetchCredits();
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ credits: creditInfo }));
+    return;
+  }
   if (body.op === "quit") {
     if (task) await task.finish({ keep: [] }).catch(() => {});
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -360,7 +477,7 @@ const srv = http.createServer(async (req, res) => {
   res.end(JSON.stringify({ error: "unknown op" }));
 });
 await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-await fs.writeFile(PORT_FILE, JSON.stringify({ port: srv.address().port }), "utf8");
+await fs.writeFile(PORT_FILE, JSON.stringify({ port: srv.address().port, credits: bootCredits }), "utf8");
 await new Promise(() => {});
 """
 
@@ -375,6 +492,169 @@ const fs = await import("node:fs/promises");
 const list = (await profiles()).map((p) => ({ id: p.id, name: p.name, isDefault: !!p.isDefault }));
 await fs.writeFile(OUT, JSON.stringify(list), "utf8");
 """
+
+# Batch credit check across selected profiles via Flow's nzlxg RPC (runs on bridge startup or on demand).
+CHECK_CREDITS_SCRIPT = r"""
+const fs = await import("node:fs/promises");
+const allProfiles = (await profiles()).filter((p) => !p.isDefault);
+const out = await Promise.all(NAMES.map(async (name) => {
+  const p = allProfiles.find((x) => x.name === name);
+  if (!p) return { name, error: "no_profile" };
+  const space = "flow-cr-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7);
+  let task = null;
+  try {
+    task = await createTaskSpace(space, { profileId: p.id });
+    const page = task.page("p1");
+    await page.goto("https://flow.google.com");
+    try {
+      await page.waitForFunction(() => !!(window.WIZ_global_data && window.WIZ_global_data.SNlM0e), undefined, { timeout: 25000 });
+    } catch {
+      const host = new URL(await page.url()).hostname;
+      return { name, error: host === "accounts.google.com" ? "not_signed_in" : "no_access" };
+    }
+    const res = await page.evaluate(async () => {
+      const wiz = window.WIZ_global_data || {};
+      if (!wiz.SNlM0e) return null;
+      const body = new URLSearchParams();
+      body.set("f.req", JSON.stringify([[["nzlxg", "[]", null, "generic"]]]));
+      body.set("at", wiz.SNlM0e);
+      const url = `/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=nzlxg&source-path=%2F&bl=${encodeURIComponent(wiz.cfb2h || "")}&f.sid=${encodeURIComponent(wiz.FdrFJe || "")}&hl=en&rt=c`;
+      const r = await fetch(url, { method: "POST", credentials: "include", body });
+      if (!r.ok) return null;
+      const txt = await r.text();
+      const m = txt.match(/\["wrb\.fr","nzlxg","((?:\\.|[^"\\])*)"/);
+      if (!m) return null;
+      const arr = JSON.parse(JSON.parse('"' + m[1] + '"'));
+      if (!Array.isArray(arr)) return null;
+      const remaining = typeof arr[0] === "number" ? arr[0] : (typeof arr[5] === "number" ? arr[5] : null);
+      const limit = typeof arr[5] === "number" ? arr[5] : null;
+      const resetAt = Array.isArray(arr[6]) && typeof arr[6][0] === "number" ? arr[6][0] : null;
+      return remaining === null ? null : { remaining, limit, reset_at: resetAt };
+    });
+    return res ? { name, ...res } : { name, error: "unavailable" };
+  } catch (e) {
+    return { name, error: String((e && e.message) || e).slice(0, 200) };
+  } finally {
+    if (task) await task.finish({ keep: [] }).catch(() => {});
+  }
+}));
+await fs.writeFile(OUT, JSON.stringify(out), "utf8");
+"""
+
+
+def video_credit_cost(duration: int | None, resolution: str | None) -> int:
+    """Flow video credit pricing: 1 credit/sec for 360p, 3 credits/sec for 720p."""
+    dur = max(1, int(duration if duration is not None else 5))
+    rate = 1 if resolution == "360p" else 3
+    return dur * rate
+
+
+class ProfileCreditsStore:
+    """Thread-safe cache of per-profile Google Flow credit balances (used to gate video generation only)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._data: dict[str, dict] = {}
+        self._checking = False
+
+    def update(self, profile: str, info: dict | None) -> None:
+        if not profile or not isinstance(info, dict):
+            return
+        rem = info.get("remaining")
+        if not isinstance(rem, (int, float)) or isinstance(rem, bool):
+            return
+        entry = {
+            "remaining": int(rem),
+            "limit": int(info["limit"]) if isinstance(info.get("limit"), (int, float)) else None,
+            "reset_at": int(info["reset_at"]) if isinstance(info.get("reset_at"), (int, float)) else None,
+            "checked_at": time.time(),
+            "error": None,
+        }
+        with self._lock:
+            self._data[profile] = entry
+
+    def record_error(self, profile: str, err: str) -> None:
+        if not profile:
+            return
+        with self._lock:
+            prev = self._data.get(profile, {})
+            self._data[profile] = {**prev, "error": err, "checked_at": time.time()}
+
+    def spend(self, profile: str, spent: int | float | None) -> None:
+        if not profile or spent is None or spent <= 0:
+            return
+        with self._lock:
+            cur = self._data.get(profile)
+            if cur and isinstance(cur.get("remaining"), int):
+                self._data[profile] = {
+                    **cur,
+                    "remaining": max(0, cur["remaining"] - int(round(spent))),
+                    "checked_at": time.time(),
+                }
+
+    def get(self, profile: str) -> dict | None:
+        with self._lock:
+            cur = self._data.get(profile)
+            return dict(cur) if cur else None
+
+    def known_remaining(self, profile: str, now: float | None = None) -> int | None:
+        """Return known remaining credits if checked and not past reset_at, else None."""
+        cur = self.get(profile)
+        if not cur or not isinstance(cur.get("remaining"), int):
+            return None
+        ts = time.time() if now is None else now
+        reset_at = cur.get("reset_at")
+        if isinstance(reset_at, int) and reset_at > 0 and ts >= reset_at:
+            return None  # credits have likely reset; allow re-check on next load
+        return cur["remaining"]
+
+    def snapshot(self) -> dict[str, dict]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._data.items()}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+
+PROFILE_CREDITS = ProfileCreditsStore()
+_CREDITS_CHECK_LOCK = threading.Lock()
+
+
+def check_profiles_credits(names: list[str] | None = None) -> dict[str, dict]:
+    """Check Google Flow credits for selected profiles (reusing warm spaces first, else lightweight ego check)."""
+    targets = list(names) if names is not None else selected_profiles(max_age=PROFILES_CACHE_TTL)
+    if not targets:
+        return {}
+    with _CREDITS_CHECK_LOCK:
+        # First query any already-warm idle workers (zero browser boot!)
+        remaining_to_boot: list[str] = []
+        for name in targets:
+            info = SPACES.query_warm_credits(name)
+            if info is not None:
+                PROFILE_CREDITS.update(name, info)
+            else:
+                remaining_to_boot.append(name)
+        if remaining_to_boot:
+            # Batch at most 4 profiles at a time so we don't overload ego-browser
+            for i in range(0, len(remaining_to_boot), 4):
+                batch = remaining_to_boot[i:i + 4]
+                with tempfile.TemporaryDirectory(prefix="flow-credits-", ignore_cleanup_errors=True) as tmp:
+                    out = Path(tmp, "credits.json")
+                    try:
+                        run_ego(build_script(CHECK_CREDITS_SCRIPT, NAMES=batch, OUT=out.as_posix()), tmp, 75)
+                        if out.is_file():
+                            for item in json.loads(out.read_text(encoding="utf-8")):
+                                pname = item.get("name")
+                                if not pname:
+                                    continue
+                                if "remaining" in item:
+                                    PROFILE_CREDITS.update(pname, item)
+                                elif item.get("error"):
+                                    PROFILE_CREDITS.record_error(pname, str(item["error"]))
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"flow credits check failed for {batch}: {exc}", flush=True)
+    return {name: PROFILE_CREDITS.get(name) or {} for name in targets}
 
 
 def ego_profiles(max_age: float = 0.0) -> list[dict]:
@@ -434,8 +714,20 @@ def flow_profiles(max_age: float = 0.0) -> list[dict]:
     wanted = {p[key] for p in saved}
     # The default profile is never usable.
     raw_profiles = ego_profiles(max_age=max_age) if max_age > 0 else ego_profiles()
-    live = [{**p, "selected": not p["isDefault"] and p[key] in wanted, "missing": False}
-            for p in sorted(raw_profiles, key=lambda p: p["name"].casefold())]  # listed order = Auto order
+    credits_map = PROFILE_CREDITS.snapshot()
+    live = []
+    for p in sorted(raw_profiles, key=lambda p: p["name"].casefold()):  # listed order = Auto order
+        cinfo = credits_map.get(p["name"])
+        live.append({
+            **p,
+            "selected": not p["isDefault"] and p[key] in wanted,
+            "missing": False,
+            **({"credits": cinfo.get("remaining"),
+                "credits_limit": cinfo.get("limit"),
+                "credits_reset_at": cinfo.get("reset_at"),
+                "credits_checked_at": cinfo.get("checked_at"),
+                "credits_error": cinfo.get("error")} if cinfo else {}),
+        })
     found = {p[key] for p in live}
     return live + [{**p, "isDefault": False, "selected": True, "missing": True}
                    for p in saved if p[key] not in found]
@@ -563,37 +855,37 @@ def build_text(prompt: str, ratio: str, kind: str, duration: int | None, resolut
 
 
 def parse_images(raw: object) -> tuple[tuple[bytes, str], ...]:
-    """Validate optional base64 image data URLs -> immutable tuple of (decoded_bytes, ext)."""
+    """Validate optional base64 reference image/video data URLs -> immutable tuple of (decoded_bytes, ext)."""
     if raw is None:
         return ()
     if not isinstance(raw, list):
-        raise ValueError("images must be a list of image data URLs")
+        raise ValueError("images must be a list of image/video data URLs")
     if len(raw) > MAX_REF_IMAGES:
-        raise ValueError(f"images supports at most {MAX_REF_IMAGES} reference images")
+        raise ValueError(f"images supports at most {MAX_REF_IMAGES} reference files")
     parsed: list[tuple[bytes, str]] = []
     total_bytes = 0
     mib = 1024 * 1024
     for idx, item in enumerate(raw):
         if not isinstance(item, str):
-            raise ValueError(f"images[{idx}] must be an image data URL string")
+            raise ValueError(f"images[{idx}] must be an image/video data URL string")
         head, sep, b64 = item.partition(";base64,")
         if not sep or not head.startswith("data:"):
-            raise ValueError(f"images[{idx}] must be a base64 image data URL")
+            raise ValueError(f"images[{idx}] must be a base64 image/video data URL")
         mime = head[5:].strip().lower()
-        ext = REF_IMAGE_MIMES.get(mime)
+        ext = REF_MEDIA_MIMES.get(mime)
         if not ext:
-            raise ValueError(f"images[{idx}] unsupported image MIME type: {mime or 'empty'}")
+            raise ValueError(f"images[{idx}] unsupported reference MIME type: {mime or 'empty'}")
         try:
             decoded = base64.b64decode(b64, validate=True)
         except (binascii.Error, ValueError) as exc:
             raise ValueError(f"images[{idx}] invalid base64 payload") from exc
         if not decoded:
-            raise ValueError(f"images[{idx}] image data is empty")
+            raise ValueError(f"images[{idx}] reference data is empty")
         if len(decoded) > MAX_REF_IMAGE_BYTES:
             raise ValueError(f"images[{idx}] exceeds {MAX_REF_IMAGE_BYTES // mib} MiB limit")
         total_bytes += len(decoded)
         if total_bytes > MAX_REF_TOTAL_BYTES:
-            raise ValueError(f"total reference image size exceeds {MAX_REF_TOTAL_BYTES // mib} MiB limit")
+            raise ValueError(f"total reference media size exceeds {MAX_REF_TOTAL_BYTES // mib} MiB limit")
         parsed.append((decoded, ext))
     return tuple(parsed)
 
@@ -660,6 +952,10 @@ class SpaceWorker:
                     self.port = int(info["port"])
                     self.alive = True
                     self.last_used = time.monotonic()
+                    if isinstance(info.get("credits"), dict):
+                        PROFILE_CREDITS.update(self.profile, info["credits"])
+                        rem = info["credits"].get("remaining")
+                        print(f"flow boot: profile {self.profile}: credits={rem}", flush=True)
                     return
                 code = str(info.get("code") or "error")
                 err = str(info.get("error") or "failed to boot Flow TaskSpace")
@@ -721,6 +1017,7 @@ class SpaceWorker:
                 "out": out.as_posix(),
                 "refFiles": ref_files,
                 "reset": self.jobs_run > 0,
+                "requiredCredits": video_credit_cost(duration, resolution) if kind == "video" else 0,
             }
             try:
                 result = self._call(payload, timeout=timeout + (240 if kind == "video" else 60))
@@ -731,8 +1028,12 @@ class SpaceWorker:
             self.jobs_run += 1
             self.last_used = time.monotonic()
 
+            if isinstance(result.get("creditInfo"), dict):
+                PROFILE_CREDITS.update(self.profile, result["creditInfo"])
             if result.get("credits") is not None:
                 print(f"flow {kind}: approved {result['credits']} credits", flush=True)
+                if not isinstance(result.get("creditInfo"), dict):
+                    PROFILE_CREDITS.spend(self.profile, result["credits"])
             if "error" in result:
                 code = str(result.get("code") or "error")
                 err_msg = str(result["error"])
@@ -741,9 +1042,9 @@ class SpaceWorker:
                 status, message = classify(code, str(result.get("reply") or ""), err_msg)
                 if status == 402 and code in ("declined", "failed") and not result.get("approved"):
                     code = "no_credits"
-                # Keep the warm TaskSpace only if the page itself is healthy (clean prompt refusal);
+                # Keep the warm TaskSpace if the page itself is healthy (clean refusal or video credit skip);
                 # recycle on profile/auth/timeout/DOM errors so the next job gets a fresh space.
-                keep = code == "declined" and status != 402
+                keep = (code == "declined" and status != 402) or (code == "no_credits" and kind == "video")
                 if not keep:
                     self.alive = False
                 return status, {"error": message}, code, keep
@@ -830,6 +1131,39 @@ class SpacePool:
         with self._lock:
             bucket = self._idle.get(profile)
             return bool(bucket)
+
+    def query_warm_credits(self, profile: str) -> dict | None:
+        """Query live credits from an idle warm worker if one is available (without creating a new space)."""
+        worker: SpaceWorker | None = None
+        with self._lock:
+            bucket = self._idle.get(profile)
+            if bucket:
+                worker = bucket.pop()
+                if not bucket:
+                    self._idle.pop(profile, None)
+                self._checked_out.add(worker)
+        if worker is None:
+            return None
+        info: dict | None = None
+        alive = False
+        try:
+            proc = getattr(worker, "proc", None)
+            if worker.alive and (proc is None or proc.poll() is None):
+                res = worker._call({"op": "credits"}, timeout=15)
+                if isinstance(res.get("credits"), dict):
+                    info = res["credits"]
+                alive = True
+        except Exception:  # noqa: BLE001
+            worker.alive = False
+        finally:
+            with self._lock:
+                self._checked_out.discard(worker)
+                if alive and worker.alive:
+                    worker.last_used = time.monotonic()
+                    self._idle.setdefault(profile, []).append(worker)
+            if not alive or not worker.alive:
+                self._close_async(worker)
+        return info
 
     def checkout(self, profile: str) -> tuple[SpaceWorker, bool]:
         """Return (worker, reused). Reuses a live idle space for profile if one is warm."""
@@ -954,17 +1288,18 @@ class SpacePool:
 
 
 class _QueueWaiter:
-    __slots__ = ("candidates", "event", "assigned", "cancelled")
+    __slots__ = ("candidates", "kind", "event", "assigned", "cancelled")
 
-    def __init__(self, candidates: list[str]) -> None:
+    def __init__(self, candidates: list[str], kind: str = "all") -> None:
         self.candidates = tuple(candidates)
+        self.kind = kind
         self.event = threading.Event()
         self.assigned: str | None = None
         self.cancelled = False
 
 
 class FlowPool:
-    """Bounded FIFO parallel slot scheduler across Flow profiles with warm-space affinity & cooldown."""
+    """Bounded FIFO parallel slot scheduler across Flow profiles with warm-space affinity & per-kind cooldown."""
 
     def __init__(
         self,
@@ -980,42 +1315,46 @@ class FlowPool:
         self._lock = threading.Lock()
         self._active_total = 0
         self._active_by_profile: dict[str, int] = {}
-        self._cooldown_until: dict[str, float] = {}
+        # Cooldowns scoped by kind: "all" (auth/access/missing), "image" (image daily limit), "video" (video credits).
+        self._cooldown_until: dict[str, dict[str, float]] = {"all": {}, "image": {}, "video": {}}
         self._waiters: collections.deque[_QueueWaiter] = collections.deque()
 
     def set_warm_check(self, fn: Callable[[str], bool]) -> None:
         self._warm_check = fn
 
-    def cooldown(self, profile: str, seconds: float) -> None:
-        """Temporarily deprioritize a broken/rate-limited profile so bursts route to healthy ones."""
+    def cooldown(self, profile: str, seconds: float, kind: str = "all") -> None:
+        """Temporarily deprioritize a broken/rate-limited profile (scoped to kind or 'all')."""
         if seconds <= 0:
             return
+        bucket = kind if kind in self._cooldown_until else "all"
         until = time.monotonic() + float(seconds)
         with self._lock:
-            self._cooldown_until[profile] = max(self._cooldown_until.get(profile, 0.0), until)
+            m = self._cooldown_until[bucket]
+            m[profile] = max(m.get(profile, 0.0), until)
 
-    def clear_cooldown(self, profile: str) -> None:
+    def clear_cooldown(self, profile: str, kind: str = "all") -> None:
         with self._lock:
-            self._cooldown_until.pop(profile, None)
+            self._cooldown_until["all"].pop(profile, None)
+            if kind in self._cooldown_until:
+                self._cooldown_until[kind].pop(profile, None)
 
     def has_waiting_for(self, profile: str) -> bool:
         with self._lock:
             return any(not w.cancelled and profile in w.candidates for w in self._waiters)
 
-    def acquire(self, candidates: list[str], deadline: float) -> str | None:
+    def acquire(self, candidates: list[str], deadline: float, kind: str = "all") -> str | None:
         """Reserve a slot on the least-loaded eligible profile (FIFO fairness when queued)."""
         waiter: _QueueWaiter | None = None
         with self._lock:
             if not self._waiters:
-                picked = self._pick(candidates)
+                picked = self._pick(candidates, kind=kind)
                 if picked is not None:
                     self._take(picked)
                     return picked
             if len(self._waiters) >= self.max_queue:
                 raise OverflowError("Flow queue is full; retry later")
-            waiter = _QueueWaiter(candidates)
+            waiter = _QueueWaiter(candidates, kind=kind)
             self._waiters.append(waiter)
-            # In case a slot is free for our candidates even while an earlier waiter wants another profile:
             self._dispatch_locked()
 
         remaining = deadline - time.monotonic()
@@ -1050,7 +1389,7 @@ class FlowPool:
             w = self._waiters.popleft()
             if w.cancelled:
                 continue
-            picked = self._pick(w.candidates)
+            picked = self._pick(w.candidates, kind=w.kind)
             if picked is not None:
                 self._take(picked)
                 w.assigned = picked
@@ -1059,15 +1398,20 @@ class FlowPool:
                 remaining.append(w)
         self._waiters = remaining
 
-    def _pick(self, candidates: Sequence[str]) -> str | None:
+    def _cooldown_for(self, profile: str, kind: str, now: float) -> float:
+        all_t = self._cooldown_until["all"].get(profile, 0.0)
+        kind_t = self._cooldown_until.get(kind, {}).get(profile, 0.0) if kind != "all" else 0.0
+        val = max(all_t, kind_t)
+        return val if val > now else 0.0
+
+    def _pick(self, candidates: Sequence[str], kind: str = "all") -> str | None:
         if self._active_total >= self.max_concurrency:
             return None
         now = time.monotonic()
-        # Clean up expired cooldowns
-        for p in [k for k, v in self._cooldown_until.items() if v <= now]:
-            self._cooldown_until.pop(p, None)
-        # Prefer non-cooled profiles; only fall back to cooled ones if every candidate is on cooldown.
-        healthy = [n for n in candidates if n not in self._cooldown_until]
+        for bucket in self._cooldown_until.values():
+            for p in [k for k, v in bucket.items() if v <= now]:
+                bucket.pop(p, None)
+        healthy = [n for n in candidates if self._cooldown_for(n, kind, now) == 0.0]
         pool_candidates = healthy if healthy else list(candidates)
         best: str | None = None
         best_key: tuple[int, int, float] | None = None
@@ -1076,7 +1420,7 @@ class FlowPool:
             if load >= self.max_per_profile:
                 continue
             warm_rank = 0 if self._warm_check(name) else 1
-            cool_until = self._cooldown_until.get(name, 0.0)
+            cool_until = self._cooldown_for(name, kind, now)
             key = (load, warm_rank, cool_until)
             if best_key is None or key < best_key:
                 best, best_key = name, key
@@ -1091,11 +1435,11 @@ class FlowPool:
     def snapshot(self) -> dict:
         now = time.monotonic()
         with self._lock:
-            cooldowns = {
-                k: round(v - now, 1)
-                for k, v in self._cooldown_until.items()
-                if v > now
-            }
+            cooldowns: dict[str, float] = {}
+            for bucket in self._cooldown_until.values():
+                for k, v in bucket.items():
+                    if v > now:
+                        cooldowns[k] = max(cooldowns.get(k, 0.0), round(v - now, 1))
             return {
                 "active_total": self._active_total,
                 "active_by_profile": dict(self._active_by_profile),
@@ -1191,15 +1535,39 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
             images: Sequence[tuple[bytes, str]] = (),
             background: str | None = None, attempt=generate,
             pool: FlowPool | None = None, allowed: list[str] | None = None,
-            queue_timeout: int | None = None, task_id: str | None = None) -> tuple[int, dict]:
-    """An explicit profile is tried alone; Auto spreads across least-loaded profiles and fails over on SWITCH."""
+            queue_timeout: int | None = None, task_id: str | None = None,
+            credits_store: ProfileCreditsStore | None = None) -> tuple[int, dict]:
+    """An explicit profile is tried alone; Auto spreads across least-loaded profiles and fails over on SWITCH.
+
+    For kind == 'video', known credit balances gate profile eligibility (1 cr/s for 360p, 3 cr/s for 720p);
+    kind == 'image' is never gated by credits.
+    """
     names = [profile] if profile else (list(allowed) if allowed is not None else selected_profiles())
     if not names:
         return 400, {"error": NO_PROFILE}
+    cstore = credits_store or PROFILE_CREDITS
+    remaining = list(names)
+    if kind == "video":
+        needed = video_credit_cost(duration, resolution)
+        eligible: list[str] = []
+        skipped_low: list[tuple[str, int]] = []
+        for n in remaining:
+            known = cstore.known_remaining(n)
+            if known is not None and known < needed:
+                skipped_low.append((n, known))
+            else:
+                eligible.append(n)
+        if not eligible:
+            best_name, best_cr = max(skipped_low, key=lambda x: x[1])
+            return 402, {
+                "error": (f"profile {best_name}: not enough Flow credits for {duration}s {resolution} video "
+                          f"(requires {needed} credits, max available: {best_cr})"),
+                "profile": best_name,
+            }
+        remaining = eligible
     scheduler = pool or POOL
     wait_budget = max(timeout, QUEUE_TIMEOUT if queue_timeout is None else queue_timeout)
     queue_deadline = time.monotonic() + wait_budget
-    remaining = list(names)
     last_name: str | None = None
     status, body = 502, {"error": "no Flow profile attempted"}
     if task_id:
@@ -1209,7 +1577,7 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
             if task_id:
                 LIVE_JOBS.set_queued(task_id)
             try:
-                name = scheduler.acquire(remaining, queue_deadline)
+                name = scheduler.acquire(remaining, queue_deadline, kind=kind)
             except OverflowError as exc:
                 if last_name is not None:
                     break
@@ -1235,10 +1603,13 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
             sys.stdout.write(f"flow {kind}: profile {name}: {code} {status}\n")
             sys.stdout.flush()
             if code in SWITCH:
-                scheduler.cooldown(name, PROFILE_COOLDOWN)
+                # Credits/quota cooldown is scoped to the current kind so video credit exhaustion
+                # never blocks image generation (and image daily limit never blocks video).
+                cool_scope = kind if code == "no_credits" else "all"
+                scheduler.cooldown(name, PROFILE_COOLDOWN, kind=cool_scope)
                 continue
             if code == "ok":
-                scheduler.clear_cooldown(name)
+                scheduler.clear_cooldown(name, kind=kind)
             break
     finally:
         if task_id:
@@ -1360,6 +1731,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {
                 "pool": POOL.snapshot(),
                 "spaces": SPACES.snapshot(),
+                "credits_by_profile": PROFILE_CREDITS.snapshot(),
                 "jobs_by_task_id": LIVE_JOBS.snapshot(),
             })
         if self.path.startswith("/profiles"):
@@ -1374,6 +1746,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self.authorized():
             return self.reply(401, {"error": "unauthorized"})
+        if self.path == "/profiles/check-credits":
+            try:
+                check_profiles_credits()
+                self.reply(200, {"profiles": flow_profiles(max_age=PROFILES_CACHE_TTL)})
+            except Exception as exc:  # noqa: BLE001
+                self.reply(502, {"error": str(exc)})
+            return
         if self.path != "/generate":
             return self.reply(404, {"error": "not found"})
         try:
@@ -1408,6 +1787,12 @@ def selftest() -> None:
     assert json.loads(first.removeprefix("const PROMPT = ").removesuffix(";")) == hostile
     # Verify 9:16 portrait fix is present in WORKER_SCRIPT
     assert "Math.max(i.naturalWidth, i.naturalHeight) > 300" in WORKER_SCRIPT
+    assert "flow-static-video-chip video.chip-video" in WORKER_SCRIPT
+    assert "nzlxg" in WORKER_SCRIPT
+    assert video_credit_cost(5, "360p") == 5
+    assert video_credit_cost(10, "360p") == 10
+    assert video_credit_cost(5, "720p") == 15
+    assert video_credit_cost(10, "720p") == 30
     assert parse_job({"prompt": "x", "ratio": "1:1", "timeout": 5}) == ("x", "1:1", 30, "image", None, None, None, (), None)
     assert parse_job({"prompt": "x", "ratio": "9:16", "kind": "video"}) == ("x", "9:16", 240, "video", 5, "720p", None, (), None)
     assert parse_job({"prompt": "x", "ratio": "1:1", "background": "transparent"})[8] == "transparent"
@@ -1423,12 +1808,21 @@ def selftest() -> None:
     assert "transparent" in build_text("apple", "1:1", "image", None, None, "transparent")
     png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()
     jpg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0fake").decode()
+    mp4_b64 = base64.b64encode(b"\x00\x00\x00\x18ftypmp42fake").decode()
     parsed_refs = parse_job({
         "prompt": "x", "ratio": "1:1",
-        "images": [f"data:image/png;base64,{png_b64}", f"data:image/jpeg;base64,{jpg_b64}"],
+        "images": [
+            f"data:image/png;base64,{png_b64}",
+            f"data:image/jpeg;base64,{jpg_b64}",
+            f"data:video/mp4;base64,{mp4_b64}",
+        ],
     })[7]
-    assert parsed_refs == ((b"\x89PNG\r\n\x1a\nfake", ".png"), (b"\xff\xd8\xff\xe0fake", ".jpg"))
-    for mime, ext in REF_IMAGE_MIMES.items():
+    assert parsed_refs == (
+        (b"\x89PNG\r\n\x1a\nfake", ".png"),
+        (b"\xff\xd8\xff\xe0fake", ".jpg"),
+        (b"\x00\x00\x00\x18ftypmp42fake", ".mp4"),
+    )
+    for mime, ext in REF_MEDIA_MIMES.items():
         assert parse_images([f"data:{mime};base64,{png_b64}"]) == ((b"\x89PNG\r\n\x1a\nfake", ext),), mime
     assert len(parse_images([f"data:image/png;base64,{png_b64}"] * MAX_REF_IMAGES)) == MAX_REF_IMAGES
     for bad_imgs in (
@@ -1437,14 +1831,14 @@ def selftest() -> None:
         [123],
         ["https://example.com/a.png"],
         ["data:image/png,notbase64"],
-        ["data:video/mp4;base64," + png_b64],
+        ["data:audio/mpeg;base64," + png_b64],
         ["data:application/pdf;base64," + png_b64],
         ["data:image/svg+xml;base64," + png_b64],
         ["data:image/png;base64,!!!not-base64!!!"],
         ["data:image/png;base64,"],
         [f"data:image/png;base64,{png_b64}"] * (MAX_REF_IMAGES + 1),
         ["data:image/png;base64," + base64.b64encode(b"x" * (MAX_REF_IMAGE_BYTES + 1)).decode()],
-        ["data:image/png;base64," + base64.b64encode(b"x" * (18 * 1024 * 1024)).decode()] * 3,
+        ["data:video/mp4;base64," + base64.b64encode(b"x" * (36 * 1024 * 1024)).decode()] * 3,
     ):
         try:
             parse_job({"prompt": "x", "ratio": "1:1", "images": bad_imgs})
@@ -1687,6 +2081,43 @@ def selftest() -> None:
     assert st_ok == 200
     sp50.close_all()
 
+    # Video-only credit gating: 360p = 1 cr/s, 720p = 3 cr/s; images are NEVER blocked by 0 credits.
+    cs = ProfileCreditsStore()
+    cs.update("a", {"remaining": 0, "limit": 50, "reset_at": int(time.time()) + 3600})
+    cs.update("b", {"remaining": 10, "limit": 50, "reset_at": int(time.time()) + 3600})
+    cs.update("c", {"remaining": 30, "limit": 50, "reset_at": int(time.time()) + 3600})
+    seen_cr: list[tuple[str, str]] = []
+
+    def cr_stub(prompt, ratio, timeout, kind, duration, resolution, prof, **_kw):
+        seen_cr.append((kind, prof))
+        return 200, {}, "ok"
+
+    cr_pool = FlowPool(max_concurrency=4, max_per_profile=2, max_queue=16)
+    # 5s 720p needs 15 cr -> skips a (0) and b (10), picks c (30)!
+    st_v720, b_v720 = run_job("v", "16:9", 30, "video", 5, "720p", None,
+                              attempt=cr_stub, pool=cr_pool, allowed=["a", "b", "c"], credits_store=cs)
+    assert st_v720 == 200 and b_v720["profile"] == "c" and seen_cr == [("video", "c")], (st_v720, b_v720, seen_cr)
+    # 5s 360p needs 5 cr -> skips a (0), picks b (10)!
+    seen_cr.clear()
+    st_v360, b_v360 = run_job("v", "16:9", 30, "video", 5, "360p", None,
+                              attempt=cr_stub, pool=cr_pool, allowed=["a", "b"], credits_store=cs)
+    assert st_v360 == 200 and b_v360["profile"] == "b" and seen_cr == [("video", "b")], (st_v360, b_v360, seen_cr)
+    # 10s 720p needs 30 cr -> only a (0) & b (10) allowed -> fast 402 without even calling attempt!
+    seen_cr.clear()
+    st_402, b_402 = run_job("v", "16:9", 30, "video", 10, "720p", None,
+                            attempt=cr_stub, pool=cr_pool, allowed=["a", "b"], credits_store=cs)
+    assert st_402 == 402 and seen_cr == [], (st_402, b_402, seen_cr)
+    # Image on profile "a" (0 credits!) MUST still succeed!
+    st_img0, b_img0 = run_job("i", "1:1", 30, "image", None, None, "a",
+                              attempt=cr_stub, pool=cr_pool, allowed=["a"], credits_store=cs)
+    assert st_img0 == 200 and b_img0["profile"] == "a" and seen_cr == [("image", "a")], (st_img0, b_img0, seen_cr)
+    # Video no_credits cooldown on "a" does NOT block image on "a".
+    cr_pool.cooldown("a", 60, kind="video")
+    seen_cr.clear()
+    st_img_after, b_img_after = run_job("i", "1:1", 30, "image", None, None, None,
+                                        attempt=cr_stub, pool=cr_pool, allowed=["a", "b"], credits_store=cs)
+    assert st_img_after == 200 and b_img_after["profile"] == "a", (st_img_after, b_img_after)
+
     print("selftest OK")
 
 
@@ -1703,6 +2134,17 @@ def main() -> None:
             signal.signal(sig, lambda *_a: (SPACES.close_all(), sys.exit(0)))
         except (ValueError, OSError):
             pass
+    # Background credit check on startup so ego load immediately populates Flow credit balances.
+    def _startup_credits() -> None:
+        try:
+            res = check_profiles_credits()
+            summary = ", ".join(f"{k}={v.get('remaining', v.get('error', '?'))}" for k, v in res.items())
+            if summary:
+                print(f"flow startup credits: {summary}", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"flow startup credits skipped: {exc}", flush=True)
+
+    threading.Thread(target=_startup_credits, name="flow-startup-credits", daemon=True).start()
     print(f"flow bridge listening on http://{HOST}:{PORT} "
           f"(concurrency={POOL.max_concurrency}, per_profile={POOL.max_per_profile}, "
           f"queue={POOL.max_queue}, idle_ttl={int(SPACES.idle_ttl)}s)", flush=True)
