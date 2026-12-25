@@ -58,7 +58,9 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
 from pydantic import ValidationError, model_validator, BaseModel, Field, SecretStr, field_validator
 
+from concurrent.futures import ThreadPoolExecutor
 from config import CFG
+from flow_watermark import remove_gemini_logo_file
 from image_converter import (
     convert_image_result,
     detect_format_from_name,
@@ -2699,6 +2701,8 @@ def readyz():
     queued_image = 0
     queued_video = 0
     for t in store.snapshot_tasks():
+        if t.get("source") == "flow":
+            continue
         if t.get("status") == "queued":
             if t.get("kind") == "video":
                 queued_video += 1
@@ -2804,12 +2808,13 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
                         "progress": existing.get("progress", 0),
                         "created_at": existing["created_at"]})
         # shortcut: one Chromium worker, cap admission at max_concurrency, add a broker if batches exceed pool size
-        if sum(t.get("kind") == "image" and t.get("status") in ("queued", "processing")
+        if sum(t.get("kind") == "image" and t.get("source") != "flow" and t.get("status") in ("queued", "processing")
                for t in tasks) >= CFG.max_concurrency:
             raise HTTPException(429, "Image queue is full; retry later")
         task = store.create_task("image", req.prompt)
         tid = task["id"]
         store.update_task(tid, api_prompt=prompt, size=req.size,
+                          model=resolve_model(req.model), source="muse",
                           response_format=req.response_format, output_format=out_fmt,
                           progress=0, queue_elapsed=0.0,
                           image_request_key=key_hash, image_request_hash=request_hash)
@@ -2989,9 +2994,33 @@ def _prepare_flow_reference_images(images: list[str]) -> list[str]:
     return prepared
 
 
+_FLOW_EXECUTOR = ThreadPoolExecutor(max_workers=128, thread_name_prefix="flow-bridge")
+
+
+async def _run_flow_thread(fn, /, *args, **kwargs):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_FLOW_EXECUTOR, lambda: fn(*args, **kwargs))
+
+
+def _flow_bridge_status() -> dict:
+    """Fetch live queue + TaskSpace snapshot from tools/flow_bridge.py (never raises)."""
+    token = os.environ.get("FLOW_BRIDGE_TOKEN", "").strip()
+    if not token:
+        return {"available": False, "error": "FLOW_BRIDGE_TOKEN missing"}
+    url = (os.environ.get("FLOW_BRIDGE_URL") or "http://host.docker.internal:18701/generate").rsplit("/", 1)[0] + "/status"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=2.0) as resp:
+            data = json.load(resp)
+        return {"available": True, **data}
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "error": str(exc)}
+
+
 def _flow_generate(prompt: str, ratio: str, timeout: int, kind: str = "image",
                    profile: str | None = None, images: list[str] | None = None,
-                   background: str | None = None, **video) -> dict:
+                   background: str | None = None, task_id: str | None = None, **video) -> dict:
     """One image or video from the host's Flow bridge, saved like any other media file."""
     token = os.environ.get("FLOW_BRIDGE_TOKEN", "").strip()
     hint = "start tools/flow_bridge.py on the host and set FLOW_BRIDGE_TOKEN"
@@ -3002,6 +3031,7 @@ def _flow_generate(prompt: str, ratio: str, timeout: int, kind: str = "image",
         **({"profile": profile} if profile else {}),
         **({"images": images} if images else {}),
         **({"background": background} if background else {}),
+        **({"task_id": task_id} if task_id else {}),
     }
     request = urllib.request.Request(
         os.environ.get("FLOW_BRIDGE_URL") or "http://host.docker.internal:18701/generate",
@@ -3009,8 +3039,8 @@ def _flow_generate(prompt: str, ratio: str, timeout: int, kind: str = "image",
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via a proxy
     try:
-        # margin covers browser startup and task-space cleanup, also over several profiles
-        with opener.open(request, timeout=max(timeout, 30) + (480 if kind == "video" else 300)) as resp:
+        # Generous margin covers burst queueing, browser startup, and multi-profile failover
+        with opener.open(request, timeout=max(timeout, 30) + 960) as resp:
             payload = json.load(resp)
         data = base64.b64decode(payload["b64"], validate=True)
         ext = ({"video/mp4": ".mp4"} if kind == "video" else
@@ -3037,21 +3067,74 @@ def _flow_generate(prompt: str, ratio: str, timeout: int, kind: str = "image",
     path = os.path.join(CFG.media_dir, name)
     with open(path, "wb") as f:
         f.write(data)
-    return {"path": path, "filename": name, "size": len(data), "kind": kind,
+    data_size = len(data)
+    try:
+        if remove_gemini_logo_file(path, kind=kind):
+            data_size = os.path.getsize(path)
+    except Exception as exc:  # noqa: BLE001 - logo cleanup is best effort, never fail generation
+        log.warning("Flow Gemini logo removal skipped for %s (%s): %s", name, kind, exc)
+    return {"path": path, "filename": name, "size": data_size, "kind": kind,
             "profile": payload.get("profile")}
+
+
+def _complete_image_task(tid: str, timing: TaskTiming, res: dict, *,
+                         account: str | None = None, profile: str | None = None) -> None:
+    url = media_url(res["filename"])
+    store.update_task(
+        tid,
+        status="completed",
+        progress=100,
+        account=account,
+        **({"profile": profile} if profile else {}),
+        **timing.finish(),
+        url=url,
+        result={
+            "url": url,
+            "filename": res["filename"],
+            "bytes": res["size"],
+            "size": res["size"],
+            "kind": res.get("kind") or "image",
+            "output_format": res.get("output_format"),
+        },
+    )
+
+
+def _fail_image_task(tid: str, timing: TaskTiming, exc: Exception, *,
+                     profile: str | None = None) -> None:
+    used_profile = getattr(exc, "profile", None) or profile
+    store.update_task(
+        tid,
+        status="failed",
+        **({"profile": used_profile} if used_profile else {}),
+        **timing.finish(),
+        error=str(getattr(exc, "detail", None) or exc),
+    )
 
 
 @app.post("/v1/images/generations")
 async def images_generations(req: ImageRequest, _=Depends(auth)):
     out_fmt, out_comp, bg = _resolve_image_output(req)
-    if resolve_model(req.model) == "flow-image" and not req.async_:
+    resolved_model = resolve_model(req.model)
+    if resolved_model == "flow-image" and not req.async_:
         raw_refs = _image_references(req)
-        ref_images = await asyncio.to_thread(_prepare_flow_reference_images, raw_refs) if raw_refs else []
-        profile = await asyncio.to_thread(_flow_profile, req.profile)
-        res = await asyncio.to_thread(
-            _flow_generate, req.prompt, _flow_ratio(req), req.timeout or CFG.image_timeout,
-            profile=profile, images=ref_images, background=bg)
-        res = await asyncio.to_thread(convert_image_result, res, out_fmt, out_comp)
+        ref_images = await _run_flow_thread(_prepare_flow_reference_images, raw_refs) if raw_refs else []
+        profile = await _run_flow_thread(_flow_profile, req.profile)
+        task = store.create_task("image", req.prompt)
+        tid = task["id"]
+        store.update_task(tid, model=resolved_model, source="flow",
+                          endpoint="/v1/images/generations",
+                          **({"profile": profile} if profile else {}),
+                          progress=10, queue_elapsed=0.0)
+        timing = TaskTiming(store, tid)
+        try:
+            res = await _run_flow_thread(
+                _flow_generate, req.prompt, _flow_ratio(req), req.timeout or CFG.image_timeout,
+                profile=profile, images=ref_images, background=bg, task_id=tid)
+            res = await _run_flow_thread(convert_image_result, res, out_fmt, out_comp)
+            _complete_image_task(tid, timing, res, profile=res.get("profile") or profile)
+        except Exception as exc:
+            _fail_image_task(tid, timing, exc, profile=profile)
+            raise
         return _image_response(req, res)
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _image_references(req))
@@ -3060,14 +3143,28 @@ async def images_generations(req: ImageRequest, _=Depends(auth)):
     timeout = req.timeout or CFG.image_timeout
     if req.async_:
         return _queue_image(req, prompt, ref_images)
+    task = store.create_task("image", req.prompt)
+    tid = task["id"]
+    store.update_task(tid, model=resolved_model, source="muse",
+                      endpoint="/v1/images/generations",
+                      progress=5, queue_elapsed=0.0)
+    timing = TaskTiming(store, tid)
     try:
-        res, _acc = await asyncio.to_thread(
-            _run_generation, prompt, "image", timeout, reference_images=ref_images)
+        res, acc_id = await asyncio.to_thread(
+            _run_generation, prompt, "image", timeout, reference_images=ref_images,
+            on_acquired=timing.acquired, on_account=timing.account,
+            on_queue=timing.queued, on_error=timing.error)
+        res = await asyncio.to_thread(convert_image_result, res, out_fmt, out_comp)
+        _complete_image_task(tid, timing, res, account=acc_id)
     except MuseAuthError as exc:
+        _fail_image_task(tid, timing, exc)
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
+        _fail_image_task(tid, timing, exc)
         raise HTTPException(502, str(exc)) from exc
-    res = await asyncio.to_thread(convert_image_result, res, out_fmt, out_comp)
+    except Exception as exc:
+        _fail_image_task(tid, timing, exc)
+        raise
     return _image_response(req, res)
 
 
@@ -3188,16 +3285,29 @@ async def images_edits(request: Request, _=Depends(auth)):
     except ValidationError as exc:
         raise HTTPException(400, f"Invalid request parameters: {exc.errors()[0].get('msg', 'invalid')}") from exc
     out_fmt, out_comp, bg = _resolve_image_output(req_obj)
-    if resolve_model(req_obj.model) == "flow-image":
+    resolved_model = resolve_model(req_obj.model)
+    if resolved_model == "flow-image":
         if req_obj.async_:
             raise HTTPException(400, "flow-image does not support async tasks")
-        ref_image_data = await asyncio.to_thread(
+        ref_image_data = await _run_flow_thread(
             _prepare_flow_reference_images, ref_image_data)
-        flow_prof = await asyncio.to_thread(_flow_profile, req_obj.profile)
-        res = await asyncio.to_thread(
-            _flow_generate, req_obj.prompt, _flow_ratio(req_obj), timeout or CFG.image_timeout,
-            profile=flow_prof, images=ref_image_data, background=bg)
-        res = await asyncio.to_thread(convert_image_result, res, out_fmt, out_comp)
+        flow_prof = await _run_flow_thread(_flow_profile, req_obj.profile)
+        task = store.create_task("image", req_obj.prompt)
+        tid = task["id"]
+        store.update_task(tid, model=resolved_model, source="flow",
+                          endpoint="/v1/images/edits",
+                          **({"profile": flow_prof} if flow_prof else {}),
+                          progress=10, queue_elapsed=0.0)
+        timing = TaskTiming(store, tid)
+        try:
+            res = await _run_flow_thread(
+                _flow_generate, req_obj.prompt, _flow_ratio(req_obj), timeout or CFG.image_timeout,
+                profile=flow_prof, images=ref_image_data, background=bg, task_id=tid)
+            res = await _run_flow_thread(convert_image_result, res, out_fmt, out_comp)
+            _complete_image_task(tid, timing, res, profile=res.get("profile") or flow_prof)
+        except Exception as exc:
+            _fail_image_task(tid, timing, exc, profile=flow_prof)
+            raise
         return _image_response(req_obj, res)
     ref_image_data = await asyncio.to_thread(
         _prepare_reference_images, ref_image_data)
@@ -3205,16 +3315,29 @@ async def images_edits(request: Request, _=Depends(auth)):
     gen_timeout = timeout or CFG.image_timeout
     if req_obj.async_:
         return _queue_image(req_obj, full_prompt, ref_image_data)
+    task = store.create_task("image", req_obj.prompt)
+    tid = task["id"]
+    store.update_task(tid, model=resolved_model, source="muse",
+                      endpoint="/v1/images/edits",
+                      progress=5, queue_elapsed=0.0)
+    timing = TaskTiming(store, tid)
     try:
-        res, _acc = await asyncio.to_thread(
+        res, acc_id = await asyncio.to_thread(
             _run_generation, full_prompt, "image", gen_timeout,
-            reference_images=ref_image_data)
+            reference_images=ref_image_data,
+            on_acquired=timing.acquired, on_account=timing.account,
+            on_queue=timing.queued, on_error=timing.error)
+        res = await asyncio.to_thread(convert_image_result, res, out_fmt, out_comp)
+        _complete_image_task(tid, timing, res, account=acc_id)
     except MuseAuthError as exc:
+        _fail_image_task(tid, timing, exc)
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
+        _fail_image_task(tid, timing, exc)
         raise HTTPException(502, str(exc)) from exc
-
-    res = await asyncio.to_thread(convert_image_result, res, out_fmt, out_comp)
+    except Exception as exc:
+        _fail_image_task(tid, timing, exc)
+        raise
     return _image_response(req_obj, res)
 
 
@@ -3239,7 +3362,10 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
         prompt = build_video_prompt(req, kinds)
     timeout = req.timeout or CFG.video_timeout
     task = store.create_task("video", req.prompt)
-    store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
+    store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0,
+                      model=resolve_model(req.model), source="flow" if flow else "muse",
+                      endpoint="/v1/videos",
+                      **({"profile": options.get("profile")} if flow and options.get("profile") else {}))
 
     store.update_task(task["id"], progress=10)
 
@@ -3252,8 +3378,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
             def prog_cb(p):
                 store.update_task(task["id"], progress=p)
             if flow:
-                _on_acquired()  # no Muse account or queue; tools/flow_bridge.py handles parallel slots & queueing
-                res, acc_id = _flow_generate(prompt, timeout=timeout, kind="video", **options), None
+                res, acc_id = _flow_generate(prompt, timeout=timeout, kind="video", task_id=task["id"], **options), None
             else:
                 res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
                                               reference_images=ref_images, on_acquired=_on_acquired,
@@ -6256,10 +6381,101 @@ def _persist_env(key: str, value: str):
     os.replace(tmp, path)
 
 
-# ------------------------- Admin: tasks / media -------------------------
+# ------------------------- Admin: tasks / queue / media -------------------------
+def _enrich_task_live(t: dict, flow_jobs: dict[str, dict]) -> dict:
+    """Overlay live Flow bridge queued/running state & assigned profile onto an active Flow task."""
+    live = flow_jobs.get(t.get("id") or "")
+    if not live:
+        return t
+    state = "processing" if live.get("state") == "running" else "queued"
+    started = live.get("started_at")
+    created = t.get("created_at") or live.get("queued_at") or time.time()
+    queue_elapsed = max(0.0, (started - created)) if started else max(0.0, time.time() - created)
+    return {
+        **t,
+        "status": state,
+        "profile": live.get("profile") or t.get("profile"),
+        "started_at": started,
+        "queue_elapsed": round(queue_elapsed, 1),
+    }
+
+
+@app.get("/admin/queue")
+async def admin_queue(_=Depends(auth)):
+    """Real-time snapshot of incoming API queue across Google Flow bridge and Muse engine."""
+    flow = await _run_flow_thread(_flow_bridge_status)
+    flow_jobs = flow.get("jobs_by_task_id") if isinstance(flow.get("jobs_by_task_id"), dict) else {}
+
+    with ACCOUNT_POOL.cond:
+        busy = set(ACCOUNT_POOL.busy_accounts)
+    counts = store.ready_counts(busy)
+    rh = rust_bridge.health(CFG, timeout=0.3)
+
+    all_tasks = store.snapshot_tasks()
+    active_requests: list[dict] = []
+    muse_queued = 0
+    muse_processing = 0
+    for t in all_tasks:
+        st = t.get("status")
+        if st not in ("queued", "processing"):
+            continue
+        item = _enrich_task_live(t, flow_jobs)
+        if item.get("source") != "flow":
+            if item.get("status") == "queued":
+                muse_queued += 1
+            else:
+                muse_processing += 1
+        active_requests.append({
+            "id": item.get("id"),
+            "kind": item.get("kind") or "image",
+            "model": item.get("model") or ("flow-video" if item.get("source") == "flow" and item.get("kind") == "video"
+                                           else "flow-image" if item.get("source") == "flow"
+                                           else f"muse-{item.get('kind') or 'image'}"),
+            "source": item.get("source") or ("flow" if item.get("profile") else "muse"),
+            "endpoint": item.get("endpoint") or "",
+            "status": item.get("status"),
+            "profile": item.get("profile"),
+            "account": item.get("account"),
+            "prompt": (item.get("prompt") or "")[:200],
+            "created_at": item.get("created_at"),
+            "started_at": item.get("started_at"),
+            "queue_elapsed": item.get("queue_elapsed"),
+        })
+
+    # Show actively running items first, then queued items in strict FIFO arrival order.
+    active_requests.sort(key=lambda r: (0 if r["status"] == "processing" else 1, r.get("created_at") or 0))
+    return {
+        "updated_at": time.time(),
+        "flow": {
+            "available": bool(flow.get("available")),
+            "error": flow.get("error"),
+            "pool": flow.get("pool"),
+            "spaces": flow.get("spaces"),
+        },
+        "muse": {
+            "accounts": counts["enabled"],
+            "busy_accounts": len(busy),
+            "idle_image_accounts": max(0, counts["idle_image"] - muse_queued),
+            "idle_video_accounts": max(0, counts["idle_video"] - muse_queued),
+            "queued_tasks": muse_queued,
+            "processing_tasks": muse_processing,
+            "max_concurrency": getattr(CFG, "max_concurrency", 0),
+            "rust_active_tasks": (rh or {}).get("active_tasks", 0),
+        },
+        "active_requests": active_requests,
+    }
+
+
 @app.get("/admin/tasks")
-def admin_tasks(limit: int = 50, _=Depends(auth)):
-    return {"tasks": store.list_tasks(limit)}
+async def admin_tasks(limit: int = 50, _=Depends(auth)):
+    tasks = store.list_tasks(limit)
+    has_active_flow = any(t.get("source") == "flow" and t.get("status") in ("queued", "processing") for t in tasks)
+    if has_active_flow:
+        flow = await _run_flow_thread(_flow_bridge_status)
+        flow_jobs = flow.get("jobs_by_task_id") if isinstance(flow.get("jobs_by_task_id"), dict) else {}
+        if flow_jobs:
+            tasks = [_enrich_task_live(t, flow_jobs) for t in tasks]
+    return {"tasks": tasks}
 
 
 @app.delete("/admin/tasks/{tid}")

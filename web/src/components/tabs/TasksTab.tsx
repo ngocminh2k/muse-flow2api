@@ -1,16 +1,20 @@
-import { useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
+  Activity,
   ArrowDown,
   ArrowRight,
   ArrowUp,
   CheckCircle2,
   Clock,
+  Cpu,
   ExternalLink,
+  Flame,
   Layers,
   Play,
   RefreshCw,
   RotateCcw,
   Search,
+  Sparkles,
   Trash2,
   XCircle,
 } from "lucide-react"
@@ -25,7 +29,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
-import type { Account, Lang, TaskItem } from "@/lib/types"
+import type { Account, AdminQueueResponse, Lang, TaskItem } from "@/lib/types"
 import { fmtBytes, fmtTime } from "@/lib/utils"
 
 interface TasksTabProps {
@@ -46,16 +50,56 @@ function normStatus(st?: string): string {
   return st || ""
 }
 
+function taskSource(item: TaskItem): "flow" | "muse" {
+  if (item.source === "flow") return "flow"
+  if (item.source === "muse") return "muse"
+  if (item.model?.startsWith("flow-") || item.profile) return "flow"
+  return "muse"
+}
+
 export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm }: TasksTabProps) {
   const [search, setSearch] = useState("")
   const [statusFilter, setStatusFilter] = useState("all")
   const [kindFilter, setKindFilter] = useState("all")
+  const [sourceFilter, setSourceFilter] = useState("all")
   const [dateFrom, setDateFrom] = useState("")
   const [dateTo, setDateTo] = useState("")
   const [sortDesc, setSortDesc] = useState(true)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000)
+  const [queueData, setQueueData] = useState<AdminQueueResponse | null>(null)
+  const prevActiveCountRef = useRef(0)
+
+  const loadQueue = useCallback(async () => {
+    try {
+      const data = await api<AdminQueueResponse>("/admin/queue")
+      setQueueData(data)
+      const activeCount = data.active_requests?.length || 0
+      if (prevActiveCountRef.current > 0 && activeCount !== prevActiveCountRef.current) {
+        void onRefresh()
+      }
+      prevActiveCountRef.current = activeCount
+    } catch {
+      // Non-fatal: keep last snapshot
+    }
+  }, [api, onRefresh])
+
+  const liveRequests = queueData?.active_requests || []
+  const liveRunning = liveRequests.filter((r) => normStatus(r.status) === "processing").length
+  const liveQueued = liveRequests.filter((r) => normStatus(r.status) === "queued").length
+
+  useEffect(() => {
+    void loadQueue()
+  }, [loadQueue])
+
+  useEffect(() => {
+    const intervalMs = liveRequests.length > 0 ? 2500 : 5000
+    const id = window.setInterval(() => {
+      if (!document.hidden) void loadQueue()
+    }, intervalMs)
+    return () => window.clearInterval(id)
+  }, [loadQueue, liveRequests.length])
 
   const stats = useMemo(() => {
     let done = 0, run = 0, queue = 0, fail = 0
@@ -69,7 +113,7 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
     return { total: tasks.length, done, run, queue, fail }
   }, [tasks])
 
-  const hasActiveTasks = stats.run + stats.queue > 0
+  const hasActiveTasks = stats.run + stats.queue + liveRequests.length > 0
   useEffect(() => {
     if (!hasActiveTasks) return
     setNowSec(Date.now() / 1000)
@@ -77,7 +121,9 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
     return () => window.clearInterval(id)
   }, [hasActiveTasks])
 
-  const hasFilter = Boolean(search.trim() || statusFilter !== "all" || kindFilter !== "all" || dateFrom || dateTo)
+  const hasFilter = Boolean(
+    search.trim() || statusFilter !== "all" || kindFilter !== "all" || sourceFilter !== "all" || dateFrom || dateTo
+  )
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -86,16 +132,17 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
     const list = tasks.filter((item) => {
       if (statusFilter !== "all" && normStatus(item.status) !== statusFilter) return false
       if (kindFilter !== "all" && item.kind !== kindFilter) return false
+      if (sourceFilter !== "all" && taskSource(item) !== sourceFilter) return false
       if (fromTs && (item.created_at || 0) < fromTs) return false
       if (toTs && (item.created_at || 0) > toTs) return false
       if (q) {
-        const hay = `${item.id || ""} ${item.prompt || ""} ${item.account || ""} ${item.error || ""}`.toLowerCase()
+        const hay = `${item.id || ""} ${item.model || ""} ${item.profile || ""} ${item.prompt || ""} ${item.account || ""} ${item.error || ""}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
     })
     return list.sort((a, b) => (sortDesc ? (b.created_at || 0) - (a.created_at || 0) : (a.created_at || 0) - (b.created_at || 0)))
-  }, [tasks, search, statusFilter, kindFilter, dateFrom, dateTo, sortDesc])
+  }, [tasks, search, statusFilter, kindFilter, sourceFilter, dateFrom, dateTo, sortDesc])
 
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
   const safePage = Math.min(page, pages)
@@ -117,8 +164,218 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
     )
   }
 
+  const flowQ = queueData?.flow
+  const museQ = queueData?.muse
+  const flowPool = flowQ?.pool
+  const flowSpaces = flowQ?.spaces
+  const flowProfiles = useMemo(() => {
+    const names = new Set<string>([
+      ...Object.keys(flowPool?.active_by_profile || {}),
+      ...Object.keys(flowSpaces?.warm_spaces_by_profile || {}),
+      ...Object.keys(flowPool?.cooldown_by_profile || {}),
+    ])
+    return Array.from(names).sort((a, b) => a.localeCompare(b))
+  }, [flowPool, flowSpaces])
+
+  const handleRefreshAll = async () => {
+    await Promise.all([loadQueue(), Promise.resolve(onRefresh())])
+  }
+
   return (
     <div className="space-y-4">
+      {/* Live API Queue Monitor */}
+      <div className="rounded-xl border bg-card shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
+          <div className="flex items-center gap-2">
+            <Activity className={`size-4 ${liveRequests.length > 0 ? "text-emerald-500 animate-pulse" : "text-muted-foreground"}`} />
+            <h3 className="text-sm font-semibold">{tr("queue_live_title")}</h3>
+            <Badge variant={liveRequests.length > 0 ? "info" : "secondary"}>
+              {tr("queue_live_badge", { active: liveRunning, queued: liveQueued })}
+            </Badge>
+          </div>
+          <Button type="button" variant="outline" size="xs" onClick={() => void handleRefreshAll()}>
+            <RefreshCw className="size-3" />
+            {tr("btn_refresh")}
+          </Button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 p-4 md:grid-cols-2">
+          {/* Google Flow Bridge Live Card */}
+          <div className="rounded-lg border bg-muted/20 p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <Sparkles className="size-3.5 text-blue-500" />
+                <span>{tr("queue_flow_title")}</span>
+              </div>
+              <Badge variant={flowQ?.available ? "success" : "destructive"}>
+                {flowQ?.available ? tr("queue_online") : tr("queue_offline")}
+              </Badge>
+            </div>
+            {flowQ?.available && flowPool && flowSpaces ? (
+              <>
+                <div className="grid grid-cols-4 gap-2 text-center">
+                  <div className="rounded-md bg-background/80 border px-2 py-1.5">
+                    <div className="text-[10px] text-muted-foreground">{tr("queue_slots")}</div>
+                    <div className="font-mono text-xs font-semibold tabular-nums">
+                      {flowPool.active_total}/{flowPool.max_concurrency}
+                    </div>
+                  </div>
+                  <div className="rounded-md bg-background/80 border px-2 py-1.5">
+                    <div className="text-[10px] text-muted-foreground">{tr("queue_waiting")}</div>
+                    <div className="font-mono text-xs font-semibold tabular-nums">
+                      {flowPool.waiting}/{flowPool.max_queue}
+                    </div>
+                  </div>
+                  <div className="rounded-md bg-background/80 border px-2 py-1.5">
+                    <div className="text-[10px] text-muted-foreground">{tr("queue_warm_spaces")}</div>
+                    <div className="font-mono text-xs font-semibold tabular-nums inline-flex items-center gap-1">
+                      <Flame className="size-3 text-amber-500" />
+                      {flowSpaces.warm_spaces_total + flowSpaces.checked_out_spaces}
+                    </div>
+                  </div>
+                  <div className="rounded-md bg-background/80 border px-2 py-1.5">
+                    <div className="text-[10px] text-muted-foreground">{tr("queue_reused")}</div>
+                    <div className="font-mono text-xs font-semibold tabular-nums">
+                      {flowSpaces.stats.spaces_reused}
+                    </div>
+                  </div>
+                </div>
+                {flowProfiles.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {flowProfiles.map((name) => {
+                      const act = flowPool.active_by_profile?.[name] || 0
+                      const warm = flowSpaces.warm_spaces_by_profile?.[name] || 0
+                      const cool = flowPool.cooldown_by_profile?.[name] || 0
+                      return (
+                        <Badge
+                          key={name}
+                          variant={cool > 0 ? "warning" : act > 0 ? "info" : "secondary"}
+                          className="font-mono text-[10px]"
+                        >
+                          {name}
+                          {act > 0 ? ` · ${act}/${flowPool.max_per_profile}` : ""}
+                          {warm > 0 ? ` · warm:${warm}` : ""}
+                          {cool > 0 ? ` · ${tr("queue_cooldown", { s: Math.ceil(cool) })}` : ""}
+                        </Badge>
+                      )
+                    })}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="text-xs text-muted-foreground truncate" title={flowQ?.error || ""}>
+                {flowQ?.error || tr("queue_offline")}
+              </div>
+            )}
+          </div>
+
+          {/* Muse Engine Live Card */}
+          <div className="rounded-lg border bg-muted/20 p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <Cpu className="size-3.5 text-purple-500" />
+                <span>{tr("queue_muse_title")}</span>
+              </div>
+              <Badge variant={(museQ?.accounts || 0) > 0 ? "success" : "secondary"}>
+                {`${museQ?.accounts ?? accounts.length} acc`}
+              </Badge>
+            </div>
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="rounded-md bg-background/80 border px-2 py-1.5">
+                <div className="text-[10px] text-muted-foreground">{tr("queue_slots")}</div>
+                <div className="font-mono text-xs font-semibold tabular-nums">
+                  {museQ ? `${museQ.processing_tasks + museQ.rust_active_tasks}/${museQ.max_concurrency}` : "—"}
+                </div>
+              </div>
+              <div className="rounded-md bg-background/80 border px-2 py-1.5">
+                <div className="text-[10px] text-muted-foreground">{tr("queue_waiting")}</div>
+                <div className="font-mono text-xs font-semibold tabular-nums">
+                  {museQ ? museQ.queued_tasks : "—"}
+                </div>
+              </div>
+              <div className="rounded-md bg-background/80 border px-2 py-1.5">
+                <div className="text-[10px] text-muted-foreground">{tr("queue_muse_idle_acc")}</div>
+                <div className="font-mono text-xs font-semibold tabular-nums">
+                  {museQ ? `${museQ.idle_image_accounts} / ${museQ.idle_video_accounts}` : "—"}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Live Active & Queued Requests Table */}
+        {liveRequests.length === 0 ? (
+          <div className="border-t px-4 py-3 text-xs text-muted-foreground">
+            {tr("queue_live_idle")}
+          </div>
+        ) : (
+          <div className="border-t max-h-[280px] overflow-auto">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-10">{tr("queue_col_pos")}</TableHead>
+                  <TableHead>{tr("col_task")}</TableHead>
+                  <TableHead>{tr("queue_col_model")}</TableHead>
+                  <TableHead>{tr("queue_col_worker")}</TableHead>
+                  <TableHead>{tr("col_status")}</TableHead>
+                  <TableHead>{tr("col_duration")}</TableHead>
+                  <TableHead>{tr("col_prompt")}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {liveRequests.map((req, idx) => {
+                  const running = normStatus(req.status) === "processing"
+                  const created = req.created_at || nowSec
+                  const total = Math.max(0, nowSec - created)
+                  const qWait = running
+                    ? (req.queue_elapsed ?? (req.started_at ? Math.max(0, req.started_at - created) : 0))
+                    : total
+                  const genTime = running ? Math.max(0, total - qWait) : 0
+                  const accLabel = req.account ? accounts.find((a) => a.id === req.account)?.label || req.account : null
+                  return (
+                    <TableRow key={req.id}>
+                      <TableCell className="font-mono text-[11px] text-muted-foreground">
+                        {idx + 1}
+                      </TableCell>
+                      <TableCell className="font-mono text-[11px] whitespace-nowrap">
+                        {req.id}
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap">
+                        <div className="flex items-center gap-1">
+                          <Badge variant={req.kind === "video" ? "info" : "purple"}>
+                            {req.kind === "video" ? tr("kind_video") : tr("kind_image")}
+                          </Badge>
+                          <span className="font-mono text-[11px] text-muted-foreground">{req.model}</span>
+                        </div>
+                      </TableCell>
+                      <TableCell className="font-mono text-[11px] whitespace-nowrap">
+                        {req.profile || accLabel || "auto"}
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant={running ? "info" : "warning"}>
+                          {running ? tr("status_processing") : tr("status_queued")}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="font-mono text-[11px] tabular-nums whitespace-nowrap">
+                        {running
+                          ? `${tr("dur_queue")} ${qWait.toFixed(0)}s · ${tr("dur_gen")} ${genTime.toFixed(0)}s`
+                          : `${tr("dur_queue")} ${qWait.toFixed(0)}s`}
+                      </TableCell>
+                      <TableCell className="max-w-[260px]">
+                        <div className="truncate text-xs" title={req.prompt || ""}>
+                          {req.prompt || ""}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  )
+                })}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+      </div>
+
+      {/* Historical Stats */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <StatCard label={tr("stat_total")} value={stats.total} icon={Layers} tone="info" />
         <StatCard label={tr("stat_done")} value={stats.done} icon={CheckCircle2} tone="success" />
@@ -157,13 +414,24 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
             </Select>
 
             <Select value={kindFilter} onValueChange={(v) => { setKindFilter(v); setPage(1) }}>
-              <SelectTrigger size="sm" className="w-auto min-w-[128px]">
+              <SelectTrigger size="sm" className="w-auto min-w-[120px]">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">{tr("filter_kind_all")}</SelectItem>
                 <SelectItem value="video">{tr("kind_video")}</SelectItem>
                 <SelectItem value="image">{tr("kind_image")}</SelectItem>
+              </SelectContent>
+            </Select>
+
+            <Select value={sourceFilter} onValueChange={(v) => { setSourceFilter(v); setPage(1) }}>
+              <SelectTrigger size="sm" className="w-auto min-w-[132px]">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{tr("filter_source_all")}</SelectItem>
+                <SelectItem value="flow">{tr("source_flow")}</SelectItem>
+                <SelectItem value="muse">{tr("source_muse")}</SelectItem>
               </SelectContent>
             </Select>
 
@@ -192,6 +460,7 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
                   setSearch("")
                   setStatusFilter("all")
                   setKindFilter("all")
+                  setSourceFilter("all")
                   setDateFrom("")
                   setDateTo("")
                   setPage(1)
@@ -204,7 +473,7 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
           </div>
 
           <div className="flex items-center gap-1.5">
-            <Button type="button" variant="outline" size="sm" onClick={() => void onRefresh()}>
+            <Button type="button" variant="outline" size="sm" onClick={() => void handleRefreshAll()}>
               <RefreshCw className="size-3.5" />
               {tr("btn_refresh")}
             </Button>
@@ -222,7 +491,7 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
                   onConfirm: async () => {
                     await api("/admin/tasks/clear", { method: "POST", body: { keep: 0 } })
                     toast.success(tr("toast_deleted"))
-                    await onRefresh()
+                    await handleRefreshAll()
                   },
                 })
               }
@@ -289,23 +558,34 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
                         : norm === "queued"
                           ? tr("status_queued")
                           : item.status
+                const src = taskSource(item)
                 const accLabel = accounts.find((a) => a.id === item.account)?.label
-                const accDisplay = accLabel ? `${accLabel} (${item.account})` : item.account || ""
+                const accDisplay = item.profile
+                  ? `Flow: ${item.profile}`
+                  : accLabel
+                    ? `${accLabel} (${item.account})`
+                    : item.account || ""
+                const resBytes = item.result?.bytes ?? item.result?.size
 
                 return (
                   <TableRow key={item.id}>
                     <TableCell className="font-mono">
                       <div className="font-medium text-foreground">{item.id}</div>
-                      {item.account && (
+                      {accDisplay && (
                         <div className="text-[10px] text-muted-foreground mt-0.5">
-                          {`${accDisplay}, #${item.attempt || 1}`}
+                          {item.profile ? accDisplay : `${accDisplay}, #${item.attempt || 1}`}
                         </div>
                       )}
                     </TableCell>
                     <TableCell>
-                      <Badge variant={item.kind === "video" ? "info" : "purple"}>
-                        {item.kind === "video" ? tr("kind_video") : tr("kind_image")}
-                      </Badge>
+                      <div className="flex flex-col items-start gap-1">
+                        <Badge variant={item.kind === "video" ? "info" : "purple"}>
+                          {item.kind === "video" ? tr("kind_video") : tr("kind_image")}
+                        </Badge>
+                        <span className="font-mono text-[10px] text-muted-foreground">
+                          {item.model || (src === "flow" ? `flow-${item.kind}` : `muse-${item.kind}`)}
+                        </span>
+                      </div>
                     </TableCell>
                     <TableCell className="max-w-[260px]">
                       <div className="truncate" title={item.prompt || ""}>
@@ -331,9 +611,9 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
                             {tr("view_result")}
                             <ExternalLink className="size-3" />
                           </a>
-                          {item.result.bytes ? (
+                          {resBytes ? (
                             <span className="font-mono text-[11px] text-muted-foreground">
-                              {fmtBytes(item.result.bytes)}
+                              {fmtBytes(resBytes)}
                             </span>
                           ) : null}
                         </div>
@@ -352,7 +632,7 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
                         onClick={async () => {
                           try {
                             await api(`/admin/tasks/${encodeURIComponent(item.id)}`, { method: "DELETE" })
-                            await onRefresh()
+                            await handleRefreshAll()
                           } catch (err) {
                             toast.error(err instanceof Error ? err.message : "Error")
                           }

@@ -210,11 +210,16 @@ export interface ProxyPoolResponse {
 export interface TaskItem {
   id: string
   kind: "image" | "video" | string
+  model?: string | null
+  source?: "flow" | "muse" | string | null
+  endpoint?: string | null
+  profile?: string | null
   prompt?: string
   status: string
   account?: string | null
   attempt?: number
   created_at?: number | null
+  started_at?: number | null
   elapsed?: number | null
   queue_elapsed?: number | null
   total_elapsed?: number | null
@@ -222,7 +227,70 @@ export interface TaskItem {
   result?: {
     url?: string
     bytes?: number
+    size?: number
+    output_format?: string | null
   } | null
+}
+
+export interface FlowQueueSnapshot {
+  available: boolean
+  error?: string | null
+  pool?: {
+    active_total: number
+    active_by_profile: Record<string, number>
+    waiting: number
+    max_concurrency: number
+    max_per_profile: number
+    max_queue: number
+    cooldown_by_profile?: Record<string, number>
+  } | null
+  spaces?: {
+    warm_spaces_total: number
+    warm_spaces_by_profile: Record<string, number>
+    checked_out_spaces: number
+    idle_ttl_seconds: number
+    max_jobs_per_space: number
+    stats: {
+      spaces_created: number
+      spaces_reused: number
+      spaces_closed: number
+      jobs_completed: number
+      jobs_failed: number
+    }
+  } | null
+}
+
+export interface MuseQueueSnapshot {
+  accounts: number
+  busy_accounts: number
+  idle_image_accounts: number
+  idle_video_accounts: number
+  queued_tasks: number
+  processing_tasks: number
+  max_concurrency: number
+  rust_active_tasks: number
+}
+
+export interface ActiveQueueRequest {
+  id: string
+  kind: "image" | "video" | "chat" | string
+  model: string
+  source: "flow" | "muse" | string
+  endpoint?: string
+  status: "queued" | "processing" | string
+  profile?: string | null
+  account?: string | null
+  prompt?: string
+  created_at?: number | null
+  started_at?: number | null
+  queue_elapsed?: number | null
+}
+
+export interface AdminQueueResponse {
+  updated_at: number
+  flow: FlowQueueSnapshot
+  muse: MuseQueueSnapshot
+  active_requests: ActiveQueueRequest[]
 }
 
 export interface MediaItem {
