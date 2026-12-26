@@ -99,7 +99,7 @@ Cần xác thực. Với hai model Google Flow (`flow-image`, `flow-video`), ser
 
 | Trường | Kiểu | Mặc định | Mô tả |
 |---|---|---|---|
-| `prompt` | `string` | *(bắt buộc)* | Mô tả ảnh cần tạo (tối đa 4000 ký tự với `flow-image`). |
+| `prompt` | `string` | *(bắt buộc)* | Mô tả ảnh cần tạo (tối đa 15000 ký tự với `flow-image`). |
 | `model` | `string` | `"muse-image"` | `"flow-image"`, `"muse-image"`, `"muse-image-2.0"` (hoặc bí danh `dall-e-3`, `gpt-image-1`, `flux`, ...). |
 | `size` | `string \| null` | `null` | Tỉ lệ hoặc kích thước. Với `flow-image`: nhận `16:9`, `9:16`, `1:1`, `4:3`, `3:4` (hoặc `1280x720`, `1920x1080`, `720x1280`, `1080x1920`, `1024x1024`, `landscape`, `portrait`, `square`; mặc định `16:9`). |
 | `aspect_ratio` | `string \| null` | `null` | Tỉ lệ khung hình (ưu tiên cùng `size`). |
@@ -180,7 +180,7 @@ Cả **`flow-video`** lẫn **`muse-video` / `muse-video-2.0`** đều chạy th
 
 | Trường | Kiểu | `flow-video` | `muse-video` / `muse-video-2.0` |
 |---|---|---|---|
-| `prompt` | `string` *(bắt buộc)* | Tối đa 4000 ký tự | Hỗ trợ thẻ tham chiếu `@Image1`, `@Video1`, `@Audio1` |
+| `prompt` | `string` *(bắt buộc)* | Flow: tối đa 15000 ký tự | Hỗ trợ thẻ tham chiếu `@Image1`, `@Video1`, `@Audio1` |
 | `model` | `string` | `"flow-video"` | `"muse-video"` hoặc `"muse-video-2.0"` |
 | `duration` | `int \| null` | Số nguyên **`3` đến `10`** (mặc định `5`) | `4` đến `30` giây |
 | `size` | `string \| null` | `16:9`, `9:16`, `360p`, `720p`, `1280x720`, `720x1280`, `640x360`, `360x640` (mặc định `16:9`, `720p`) | `21:9`, `16:9`, `4:3`, `1:1`, `3:4`, `9:16` hoặc `WxH` |
@@ -287,7 +287,7 @@ Trả về danh sách trực tiếp tất cả profile từ `ego-browser` cùng 
   ]
 }
 ```
-*(Profile mặc định `isDefault: true` không bao giờ được chọn làm profile Flow.)*
+*(`isDefault: true` chỉ là profile `ego-browser` dùng gần nhất; vẫn tick chọn làm profile Flow được.)*
 
 ### `POST /admin/flow/credits`
 Chủ động kiểm tra lại số dư credit hiện tại của các profile Flow đang được chọn trên `ego-browser` và trả về danh sách `profiles` đã cập nhật. *(Credit chỉ chặn `flow-video` theo mức `360p = 1 cr/s`, `720p = 3 cr/s`; không bao giờ chặn `flow-image`.)*

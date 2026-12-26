@@ -35,7 +35,7 @@ from pathlib import Path
 HOST, PORT = "127.0.0.1", 18701
 RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4")
 VIDEO_RATIOS = ("16:9", "9:16")
-MAX_PROMPT = 4000
+MAX_PROMPT = 15000
 MAX_REF_IMAGES = 4
 MAX_REF_IMAGE_BYTES = 40 * 1024 * 1024
 MAX_REF_TOTAL_BYTES = 100 * 1024 * 1024
@@ -423,7 +423,7 @@ async function runOne(job) {
 
 let bootCredits = null;
 try {
-  const profile = (await profiles()).find((p) => p.name === PROFILE && !p.isDefault);
+  const profile = (await profiles()).find((p) => p.name === PROFILE);
   if (!profile) fail("no_profile", "ego-browser profile not found: " + PROFILE);
   task = await createTaskSpace(SPACE, { profileId: profile.id });
   page = task.page("p1");
@@ -496,7 +496,7 @@ await fs.writeFile(OUT, JSON.stringify(list), "utf8");
 # Batch credit check across selected profiles via Flow's nzlxg RPC (runs on bridge startup or on demand).
 CHECK_CREDITS_SCRIPT = r"""
 const fs = await import("node:fs/promises");
-const allProfiles = (await profiles()).filter((p) => !p.isDefault);
+const allProfiles = await profiles();
 const out = await Promise.all(NAMES.map(async (name) => {
   const p = allProfiles.find((x) => x.name === name);
   if (!p) return { name, error: "no_profile" };
@@ -712,7 +712,6 @@ def flow_profiles(max_age: float = 0.0) -> list[dict]:
     except (OSError, ValueError, KeyError, TypeError):
         saved, key = [], "id"
     wanted = {p[key] for p in saved}
-    # The default profile is never usable.
     raw_profiles = ego_profiles(max_age=max_age) if max_age > 0 else ego_profiles()
     credits_map = PROFILE_CREDITS.snapshot()
     live = []
@@ -720,7 +719,7 @@ def flow_profiles(max_age: float = 0.0) -> list[dict]:
         cinfo = credits_map.get(p["name"])
         live.append({
             **p,
-            "selected": not p["isDefault"] and p[key] in wanted,
+            "selected": p[key] in wanted,
             "missing": False,
             **({"credits": cinfo.get("remaining"),
                 "credits_limit": cinfo.get("limit"),
@@ -1845,6 +1844,13 @@ def selftest() -> None:
         except ValueError:
             continue
         raise AssertionError(f"Expected ValueError for bad images: {type(bad_imgs)}")
+    assert len(parse_job({"prompt": "p" * 15000, "ratio": "1:1"})[0]) == 15000
+    try:
+        parse_job({"prompt": "p" * 15001, "ratio": "1:1"})
+    except ValueError as exc:
+        assert "15000" in str(exc)
+    else:
+        raise AssertionError("Expected ValueError for a 15001 character prompt")
     video = {"prompt": "x", "ratio": "16:9", "kind": "video"}
     assert parse_job({**video, "duration": 10, "resolution": "360p"})[4:6] == (10, "360p")
     for bad in ({"prompt": " ", "ratio": "1:1"}, {"prompt": "x", "ratio": "2:1"}, [],
@@ -1882,13 +1888,17 @@ def selftest() -> None:
     try:
         SELECTION.write_text(json.dumps({"selected": [{"id": "1", "name": "x"}, {"id": "0", "name": "main"}]}),
                              encoding="utf-8")
-        assert selected_profiles() == ["x"] and refused("y") and refused("main") and not refused("x")
+        assert selected_profiles() == ["main", "x"] and refused("y") and not refused("main") and not refused("x")
         ego(("0", "main"), ("1", "renamed"), ("2", "y"), ("3", "new"))
-        assert marks() == [("main", False, False), ("new", False, False), ("renamed", True, False),
+        assert marks() == [("main", True, False), ("new", False, False), ("renamed", True, False),
                            ("y", False, False)]
         assert not refused("renamed") and refused("x") and refused("new")
         ego(("0", "main"), ("2", "y"))
-        assert marks()[-1] == ("x", True, True) and selected_profiles() == [] and refused("x")
+        assert marks()[-1] == ("x", True, True) and selected_profiles() == ["main"] and refused("x")
+        # isDefault only means "used last": Auto picks it, and neither browser script filters on it.
+        assert run_job("x", "1:1", 60, "image", None, None, None, attempt=lambda *a: (200, {}, "ok"),
+                       pool=FlowPool(1, 1, 1)) == (200, {"profile": "main"})
+        assert not any("isDefault" in s for s in (WORKER_SCRIPT, CHECK_CREDITS_SCRIPT))
         for text in ('{"selected": []}', "junk"):
             SELECTION.write_text(text, encoding="utf-8")
             assert refused(None) and run_job("x", "1:1", 60, "image", None, None, None)[0] == 400, text

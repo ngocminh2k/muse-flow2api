@@ -13,7 +13,6 @@ import type { Lang } from "@/lib/types"
 interface FlowProfile {
   id: string | null
   name: string
-  isDefault: boolean
   selected: boolean
   missing: boolean
   credits?: number | null
@@ -131,7 +130,7 @@ export function FlowAccountsCard({ api, lang, tr }: FlowAccountsCardProps) {
             <label key={p.id ?? p.name} className="flex items-center gap-2 font-mono">
               <Checkbox
                 checked={p.selected}
-                disabled={busy || p.isDefault || !p.id}
+                disabled={busy || !p.id}
                 onCheckedChange={(v) => p.id && void toggle(p.id, v === true)}
               />
               <span>{p.name}</span>
@@ -148,12 +147,11 @@ export function FlowAccountsCard({ api, lang, tr }: FlowAccountsCardProps) {
                   {p.credits} cr
                 </Badge>
               )}
-              {p.credits == null && p.credits_error && !p.isDefault && !p.missing && (
+              {p.credits == null && p.credits_error && !p.missing && (
                 <Badge variant="warning" className="font-sans text-[10px] px-1.5 py-0" title={p.credits_error}>
                   {p.credits_error}
                 </Badge>
               )}
-              {p.isDefault && <span className="font-sans text-muted-foreground">({tr("flow_accounts_default")})</span>}
               {p.missing && <span className="font-sans text-destructive">({tr("flow_accounts_missing")})</span>}
             </label>
           ))}
