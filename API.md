@@ -17,7 +17,7 @@ Tài liệu tham chiếu đầy đủ để tích hợp **Muse.ai** (`muse-spark
 
 | Model ID | Nguồn | Endpoint | Kiểu trả về | Ghi chú chính |
 |---|---|---|---|---|
-| `flow-image` | Google Flow | `POST /v1/images/generations`, `POST /v1/images/edits` | **Sync** (trả ảnh trực tiếp) | Tỉ lệ `16:9`, `9:16`, `1:1`, `4:3`, `3:4`. Hỗ trợ tối đa **4 ảnh tham chiếu** (chỉ ảnh, tối đa 20 MiB/ảnh, tổng 50 MiB). Không hỗ trợ `async`. |
+| `flow-image` | Google Flow | `POST /v1/images/generations`, `POST /v1/images/edits`, `POST /v1/images/tasks` | Sync hoặc Async | Tỉ lệ `16:9`, `9:16`, `1:1`, `4:3`, `3:4`. Hỗ trợ tối đa **4 ảnh hoặc video tham chiếu** (tối đa 40 MiB/tệp, tổng 100 MiB). |
 | `flow-video` | Google Flow | `POST /v1/videos` → poll `GET /v1/videos/{id}` | **Async** (task polling) | `3–10` giây (mặc định `5`), `360p`/`720p`, `16:9`/`9:16`. Tiêu thụ Flow credits. Hỗ trợ tối đa **4 ảnh hoặc video tham chiếu** (không nhận audio/PDF) và `video_mode` để sửa / nối dài video. |
 | `muse-image` / `muse-image-2.0` | Muse.ai | `POST /v1/images/generations`, `/v1/images/edits`, `/v1/images/tasks` | Sync hoặc Async | Hỗ trợ tới 10 tư liệu tham chiếu. |
 | `muse-video` / `muse-video-2.0` | Muse.ai | `POST /v1/videos` → poll `GET /v1/videos/{id}` | **Async** (task polling) | `4–30` giây, 6 tỉ lệ (`21:9`, `16:9`, `4:3`, `1:1`, `3:4`, `9:16`), có âm thanh, hỗ trợ `@Image1`/`@Video1`/`@Audio1` và `video_mode`. |
@@ -32,7 +32,7 @@ Tài liệu tham chiếu đầy đủ để tích hợp **Muse.ai** (`muse-spark
 | `GET` | `/v1/models` | Danh sách model và danh sách Flow `profiles` đang bật |
 | `POST` | `/v1/images/generations` | Tạo ảnh (`flow-image`, `muse-image`, `muse-image-2.0`) |
 | `POST` | `/v1/images/edits` | Sửa ảnh / image-to-image (`flow-image` và `muse-image*`, hỗ trợ multipart và JSON) |
-| `POST` | `/v1/images/tasks` | Tạo tác vụ ảnh bất đồng bộ (chỉ `muse-image*`, hỗ trợ `Idempotency-Key`) |
+| `POST` | `/v1/images/tasks` | Tạo tác vụ ảnh bất đồng bộ (`flow-image` và `muse-image*`, hỗ trợ `Idempotency-Key`) |
 | `GET` | `/v1/images/tasks/{task_id}` | Tra cứu trạng thái tác vụ ảnh |
 | `GET` | `/v1/images/tasks/{task_id}/content` | Tải trực tiếp file ảnh thành phẩm |
 | `POST` | `/v1/videos` *(bí danh `/v1/videos/generations`)* | Tạo tác vụ video (`flow-video`, `muse-video`, `muse-video-2.0`) |
@@ -109,7 +109,7 @@ Cần xác thực. Với hai model Google Flow (`flow-image`, `flow-video`), ser
 | `background` | `string \| null` | `null` (`"auto"`) | `"auto"`, `"transparent"` (tạo ảnh **không nền** — với `flow-image` sử dụng Google Flow **Nano Banana 3** trả về **RGBA PNG độ phân giải gốc** có kênh alpha trong suốt thật; tự đặt `output_format: "png"` nếu bỏ trống và trả `400` nếu chọn `jpeg`), hoặc `"opaque"`. |
 | `timeout` | `int \| null` | `240` | Thời gian chờ tối đa (giây, từ `10` đến `600`). |
 | `profile` | `string \| null` | `null` (`"auto"`) | **Chỉ dùng cho `flow-image`**. `"auto"` / bỏ trống để tự chọn & tự đổi profile khi hết tín dụng/chưa đăng nhập; hoặc truyền đúng tên một profile đang bật (lấy từ `GET /v1/models`). |
-| `async` | `bool` | `false` | **Chỉ dùng cho `muse-image*`**. Nếu `true`, trả HTTP `202` kèm `task_id` để poll tại `/v1/images/tasks/{id}`. `flow-image` trả `400`. |
+| `async` | `bool` | `false` | Nếu `true`, trả HTTP `202` kèm `task_id` để poll tại `/v1/images/tasks/{id}`. `flow-image` có tối đa `128` tác vụ Flow chưa xong (tính riêng, không chung `max_concurrency` của Muse); vượt quá trả `429`. |
 | `images` | `array \| null` | `null` | Danh sách URL công khai hoặc Data URL (`data:image/...;base64,...`, `data:video/...;base64,...`) làm tư liệu tham chiếu (bí danh: `reference_images`, `image_urls`, `character_images`, `videos`). `muse-image*` nhận tối đa 10 tư liệu; `flow-image` nhận tối đa **4 tệp ảnh/video** (`png`/`jpeg`/`webp`/`gif`/`heic`/`heif`/`avif`/`mp4`/`mov`/`m4v`/`3gp`/`avi`/`webm`, 40 MiB/tệp, tổng 100 MiB; trả `400` nếu kèm audio/PDF). |
 | `extra` | `string \| null` | `null` | Ghi chú bổ sung cho prompt (chỉ `muse-image*`). |
 
@@ -136,7 +136,7 @@ Khi `response_format: "url"`:
 
 ### `POST /v1/images/edits` (Muse & Google Flow)
 Chấp nhận cả `multipart/form-data` (trường file `image` / `image[]`, có thể lặp nhiều lần; hỗ trợ thêm `profile`, `output_format`, `output_compression`, `background`) lẫn `application/json`. Trả cùng cấu trúc JSON như `/v1/images/generations`.
-- Với `model: "flow-image"`: hỗ trợ cả **ảnh và video tham chiếu** (tối đa **4 tệp**, 40 MiB/tệp, tổng 100 MiB; không hỗ trợ `async: true`, không nhận audio/PDF).
+- Với `model: "flow-image"`: hỗ trợ cả **ảnh và video tham chiếu** (tối đa **4 tệp**, 40 MiB/tệp, tổng 100 MiB; hỗ trợ `async: true`, không nhận audio/PDF).
 
 ```bash
 # Tạo ảnh không nền (transparent PNG) bằng Google Flow Nano Banana 3
@@ -477,7 +477,7 @@ while (true) {
 
 | HTTP Status | Ý nghĩa | Cách xử lý |
 |---|---|---|
-| `400` | Tham số không hợp lệ (ví dụ: sai `size`/`duration`/`resolution`, chưa tick profile Flow nào, truyền `async: true` cho `flow-image`, gửi quá 4 tệp tham chiếu hoặc kèm audio/PDF cho Flow, `video_mode` của `flow-video` sai hoặc không kèm đúng 1 video, vi phạm chính sách nội dung) | Kiểm tra `error.message` / `detail`; gọi `GET /v1/models` xem danh sách `profiles`. |
+| `400` | Tham số không hợp lệ (ví dụ: sai `size`/`duration`/`resolution`, chưa tick profile Flow nào, gửi quá 4 tệp tham chiếu hoặc kèm audio/PDF cho Flow, `video_mode` của `flow-video` sai hoặc không kèm đúng 1 video, vi phạm chính sách nội dung) | Kiểm tra `error.message` / `detail`; gọi `GET /v1/models` xem danh sách `profiles`. |
 | `401` | Sai hoặc thiếu `MUSE2API_KEY` | Kiểm tra header `Authorization: Bearer ...` hoặc `x-api-key`. |
 | `402` | Tài khoản Flow hết tín dụng (`not enough credits`) | Tick thêm profile còn tín dụng trong `/admin` hoặc nạp thêm credits. |
 | `404` | Không tìm thấy `task_id` hoặc file media | Kiểm tra lại ID / file đã quá hạn `MUSE2API_MEDIA_RETENTION_DAYS`. |
@@ -490,6 +490,6 @@ while (true) {
 ### Những điểm cần nhớ để tích hợp nhanh không bị vấp
 1. **Chạy song song, giữ ấm TaskSpace & xếp hàng FIFO**: `tools/flow_bridge.py` chạy **song song nhiều job Flow cùng lúc** (mặc định `FLOW_MAX_CONCURRENCY=4`, tối đa `FLOW_MAX_PER_PROFILE=2` job mỗi profile), **giữ nguyên TaskSpace `ego-browser` đang mở** chừng nào hàng chờ vẫn còn (hoặc trong khoảng `FLOW_SPACE_IDLE_TTL=60` giây) để gửi trực tiếp job kế tiếp vào giao diện Flow mà không mất thời gian đóng/mở lại trình duyệt. Hàng đợi chờ FIFO hỗ trợ tới `FLOW_MAX_QUEUE=128` request; theo dõi trạng thái trực tiếp tại `GET http://127.0.0.1:18701/status`.
 2. **Tự động xóa logo Gemini hiển thị (giữ nguyên SynthID)**: Mọi ảnh (`flow-image`, cả RGB lẫn RGBA không nền) và video (`flow-video`) sinh từ Google Flow được tự động xóa sạch logo ngôi sao Gemini hiển thị bằng reverse alpha blending trước khi lưu và trả về (không chạm vào dấu chìm AI SynthID hay ảnh từ Muse).
-3. **Đặt HTTP client timeout đủ dài cho `flow-image`**: Vì `POST /v1/images/generations` với `flow-image` là **đồng bộ**, hãy đặt timeout phía client tối thiểu `180–300` giây (tăng thêm nếu gửi lô lớn để có thời gian chờ trong hàng đợi).
+3. **Đặt HTTP client timeout đủ dài cho `flow-image`**: Khi gọi `POST /v1/images/generations` với `flow-image` ở chế độ **đồng bộ** (không có `async: true`), hãy đặt timeout phía client tối thiểu `180–300` giây (tăng thêm nếu gửi lô lớn để có thời gian chờ trong hàng đợi).
 4. **`flow-video` luôn là bất đồng bộ**: `POST /v1/videos` trả ngay `task_id`; bạn có thể gửi nhiều `POST /v1/videos` song song rồi poll từng `GET /v1/videos/{task_id}`.
 5. **Kiểm tra nhanh trước khi gọi**: Gọi `GET /v1/models` — nếu mục `flow-image` có `"profiles": [...]` không rỗng và không có `profiles_error`, hệ thống Flow đã sẵn sàng 100%.

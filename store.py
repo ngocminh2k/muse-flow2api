@@ -1624,6 +1624,12 @@ class Store:
         with _LOCK:
             return list(self.tasks.values())
 
+    def mark_processing(self, tid: str) -> None:
+        """queued -> processing only: never reopens a finished task."""
+        with _LOCK:
+            if (self.tasks.get(tid) or {}).get("status") == "queued":
+                self.update_task(tid, status="processing")
+
     def get_task(self, tid: str) -> dict | None:
         with _LOCK:
             return self.tasks.get(tid)

@@ -1724,6 +1724,16 @@ def parse_job(data: object, allowed: list[str] | None = None) -> tuple[
     return prompt, ratio, min(1800, max(30, timeout)), kind, duration, resolution, profile, images, background, mode
 
 
+def parse_queue_timeout(data: object) -> int | None:
+    """Optional seconds a job may wait for a slot (None = QUEUE_TIMEOUT). ValueError on a bad value."""
+    value = data.get("queue_timeout") if isinstance(data, dict) else None
+    if value is None:
+        return None
+    if type(value) is not int or not 30 <= value <= 7200:
+        raise ValueError("queue_timeout must be an integer from 30 to 7200")
+    return value
+
+
 def load_env(name: str) -> str:
     """The environment, else the repo's .env."""
     found = os.environ.get(name, "").strip()
@@ -1825,6 +1835,7 @@ class Handler(BaseHTTPRequestHandler):
             raw_payload = json.loads(self.rfile.read(length).decode("utf-8"))
             allowed = selected_profiles(max_age=PROFILES_CACHE_TTL)
             job = parse_job(raw_payload, allowed=allowed)
+            queue_timeout = parse_queue_timeout(raw_payload)
             raw_tid = raw_payload.get("task_id") if isinstance(raw_payload, dict) else None
             task_id = raw_tid.strip()[:64] if isinstance(raw_tid, str) and raw_tid.strip() else None
         except ValueError as exc:
@@ -1832,7 +1843,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001 - ego-browser unavailable
             return self.reply(503, {"error": f"could not list ego-browser profiles: {exc}"})
         try:
-            status, body = run_job(*job, allowed=allowed, task_id=task_id)
+            status, body = run_job(*job, allowed=allowed, task_id=task_id, queue_timeout=queue_timeout)
         except Exception as exc:  # noqa: BLE001
             status, body = 502, {"error": str(exc)}
         self.reply(status, body)
@@ -1915,6 +1926,13 @@ def selftest() -> None:
         assert "15000" in str(exc)
     else:
         raise AssertionError("Expected ValueError for a 15001 character prompt")
+    assert parse_queue_timeout({}) is None and parse_queue_timeout({"queue_timeout": 3600}) == 3600
+    for bad_wait in (29, 7201, "60", 60.0, True):
+        try:
+            parse_queue_timeout({"queue_timeout": bad_wait})
+        except ValueError:
+            continue
+        raise AssertionError(bad_wait)
     video = {"prompt": "x", "ratio": "16:9", "kind": "video"}
     assert parse_job({**video, "duration": 10, "resolution": "360p"})[4:6] == (10, "360p")
     clip, still = f"data:video/mp4;base64,{mp4_b64}", f"data:image/png;base64,{png_b64}"
