@@ -89,9 +89,65 @@ FAILURE = re.compile(r"something went wrong|\berror\b|\bfail(?:ed|ure|s)?\b"
                      r"|(?<!xin )\blỗi\b|không thành công|thất bại")
 CANNOT = re.compile(r"\bcan't\b|\bcannot\b|\bunable\b|không thể")
 
+# Which media on the page is the result. Passed to page.evaluate, so it is self-contained;
+# tests/test_flow_page.py runs it against HTML fixtures.
+PAGE_JS = r"""
+const flowScan = ({ files, approved, before, want, loose, scroll }) => {
+  if (!location.pathname.includes("/project/")) return null;
+  // Tile and ingredient chip share the asset; only the size suffix after the last "=" differs.
+  const asset = (url) => (url || "").replace(/=[^=]*$/, "");
+  const isAsb = (url) => !!url && url.startsWith("https://flow.google.com/asb/");
+  const urls = (root, media) => [...root.querySelectorAll(media)]
+    .flatMap((m) => [m.src, m.currentSrc, m.poster]).filter(Boolean);
+  const chips = [...document.querySelectorAll(
+    "flow-image-ingredient-chip, flow-video-ingredient-chip, flow-static-image-chip, flow-static-video-chip")];
+  const ignored = new Set([...before, ...chips.flatMap((c) => urls(c, "img, video"))].map(asset));
+  const attached = chips.filter((c) => {
+    if (!c.closest("flow-chat-ingredient-row")) return false;
+    const m = c.querySelector("img, video");
+    // A video chip that shows no media at all counts: its tile is in `before` (approval, composer chip).
+    if (!m) return c.matches("flow-video-ingredient-chip");
+    return m.tagName === "IMG" ? m.complete && m.naturalWidth > 0 : !!(m.currentSrc || m.src || m.poster);
+  }).length;
+  // Until every reference shows its chip, a source tile cannot be told from a result.
+  const images = attached < files ? [] : [
+    ...document.querySelectorAll("flow-a2ui-message-renderer img"),
+    ...(files ? document.querySelectorAll("flow-image-tile img") : document.images),
+  ].filter((i) => i.complete && Math.max(i.naturalWidth, i.naturalHeight) > 300 &&
+    isAsb(i.src) && !ignored.has(asset(i.src)) &&
+    !i.closest("flow-agent-session-thumbnail")); // side bar: may show another session
+  const image = images.find((i) => Math.abs(i.naturalWidth / i.naturalHeight / want - 1) < 0.08) ||
+    (loose ? images[0] : null);
+  const all = [...document.querySelectorAll("flow-video-tile")];
+  const tileUrls = (t) => urls(t, "img.thumbnail, video");
+  // With reference files nothing is generated before the approval: every tile until then is a source.
+  const tiles = files && !approved ? [] : all.filter((t) => !tileUrls(t).some((u) => ignored.has(asset(u))));
+  const last = (list) => list.filter((t) => t.closest("flow-a2ui-message-renderer")).at(-1) || list.at(-1);
+  const playerOf = (t) => t.querySelector("video")?.currentSrc;
+  const playing = last(tiles.filter((t) => isAsb(playerOf(t))));
+  const tile = last(tiles.filter((t) => t.querySelector("img.thumbnail")));
+  let at = null;
+  if (scroll && tile && !playing) {
+    tile.scrollIntoView({ block: "center" });
+    const r = tile.getBoundingClientRect();
+    at = { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  }
+  return {
+    at,
+    chips: attached,
+    image: image ? image.src : null,
+    player: playing ? playerOf(playing) : null,
+    tiles: tiles.length,
+    tileUrls: all.flatMap(tileUrls),
+    tileText: tiles.map((t) => t.innerText).join(" ").normalize("NFC"),
+    thumbnail: !!tile,
+  };
+};
+"""
+
 # Persistent ego-browser worker daemon: keeps one TaskSpace + Flow page alive across
 # sequential jobs and exposes a localhost-only authenticated HTTP control socket.
-WORKER_SCRIPT = r"""
+WORKER_SCRIPT = PAGE_JS + r"""
 const http = await import("node:http");
 const fs = await import("node:fs/promises");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -167,7 +223,7 @@ async function dismissMediaConsentDialog() {
 }
 
 async function runOne(job) {
-  let approved = false, credits = null, reply = "";
+  let approved = false, credits = null, reply = "", creditInfo = null;
   const KIND = job.kind;
   const RATIO = job.ratio;
   const TEXT = job.text;
@@ -179,10 +235,10 @@ async function runOne(job) {
   try {
     await ensureComposer(!!job.reset);
     if (KIND === "video" && REQUIRED_CREDITS > 0) {
-      const creditInfo = await fetchCredits();
+      creditInfo = await fetchCredits();
       if (creditInfo && typeof creditInfo.remaining === "number" && creditInfo.remaining < REQUIRED_CREDITS) {
         return {
-          error: `Not enough Flow credits (${creditInfo.remaining} available, need ${REQUIRED_CREDITS})`,
+          error: `Not enough Flow credits (${creditInfo.remaining} available${job.mode ? "" : `, need ${REQUIRED_CREDITS}`})`,
           code: "no_credits",
           reply: `You don't have enough credits (${creditInfo.remaining} < ${REQUIRED_CREDITS}).`,
           creditInfo,
@@ -234,20 +290,21 @@ async function runOne(job) {
     }
     await page.click(box);
     await page.keyboard.insertText(TEXT);
-    const before = await page.evaluate(() => [...document.images].map((i) => i.src));
+    // Taken with the references attached and right before Start: none of these can be the result.
     const beforeState = await page.evaluate(() => {
       const norm = (s) => (s || "").normalize("NFC").replace(/\u2019/g, "'").trim();
       return {
         path: location.pathname,
         a2uiCount: document.querySelectorAll("flow-chat-feed flow-a2ui-message-renderer").length,
-        tileCount: document.querySelectorAll("flow-video-tile").length,
-        videos: [...document.querySelectorAll("flow-video-tile video")].map((v) => v.currentSrc || v.src).filter(Boolean),
+        media: [...document.querySelectorAll("img, video")]
+          .flatMap((m) => [m.src, m.currentSrc, m.poster]).filter(Boolean),
         tail: norm(document.body.innerText).slice(-600),
       };
     });
+    const before = beforeState.media;
     await page.click('loc=css:button[aria-label="Start generation"], button[aria-label="Bắt đầu tạo"]');
     const tail = async () => " | page: " + await page.evaluate(() => document.body.innerText.slice(-300));
-    const probe = () => page.evaluate(({ path, a2uiCount, tileCount, tail: prevTail }) => {
+    const probe = () => page.evaluate(({ path, a2uiCount, tail: prevTail }) => {
       if (!location.pathname.includes("/project/")) return null;
       const norm = (s) => (s || "").normalize("NFC").replace(/\u2019/g, "'").trim();
       const labels = [...document.querySelectorAll("button[aria-label]")]
@@ -273,8 +330,6 @@ async function runOne(job) {
         .find((g) => /Từ chối|\bReject\b/.test(norm(g.innerText)));
       let el = group;
       for (let i = 0; i < 3 && el?.parentElement && !/tín dụng|credit/i.test(norm(el.innerText)); i++) el = el.parentElement;
-      const tiles = [...document.querySelectorAll("flow-video-tile")];
-      const newTiles = isNewProject ? tiles.length : Math.max(0, tiles.length - tileCount);
       const hasStop = labels.some((l) => l === "Stop" || l === "Dừng");
       return {
         idle: labels.some((l) => l === "Start generation" || l === "Bắt đầu tạo") && !hasStop,
@@ -283,64 +338,31 @@ async function runOne(job) {
         limitHint,
         question: el ? norm(el.innerText) : null,
         vi: !!group && norm(group.innerText).includes("Từ chối"),
-        tiles: newTiles,
-        tileText: norm(tiles.map((t) => t.innerText).join(" ")),
-        thumbnail: !!document.querySelector("flow-a2ui-message-renderer flow-video-tile img.thumbnail, flow-video-tile img.thumbnail"),
       };
     }, beforeState);
     const grace = KIND === "video" ? 15000 : 12000;
     let idleSince = null;
-    const playerSrc = () => page.evaluate((beforeVideos) => {
-      const vids = [
-        ...document.querySelectorAll("flow-a2ui-message-renderer flow-video-tile video"),
-        ...document.querySelectorAll("flow-video-tile video"),
-      ];
-      for (let i = vids.length - 1; i >= 0; i--) {
-        const url = vids[i]?.currentSrc;
-        if (url && url.startsWith("https://flow.google.com/asb/") && !beforeVideos.includes(url)) return url;
-      }
-      return null;
-    }, beforeState.videos);
+    let unnamedSince = null;
+    const [w, h] = RATIO.split(":").map(Number);
+    const scan = (opts = {}) => page.evaluate(flowScan,
+      { files: REF_FILES.length, approved, before, want: w / h, loose: false, scroll: false, ...opts });
     const findVideo = async () => {
-      const playing = await playerSrc();
-      if (playing) return playing;
-      const at = await page.evaluate(() => {
-        if (!location.pathname.includes("/project/")) return null;
-        const a2uiThumbs = [...document.querySelectorAll("flow-a2ui-message-renderer flow-video-tile img.thumbnail")];
-        const allThumbs = a2uiThumbs.length ? a2uiThumbs : [...document.querySelectorAll("flow-video-tile img.thumbnail")];
-        const tile = allThumbs.at(-1)?.closest("flow-video-tile");
-        if (!tile) return null;
-        tile.scrollIntoView({ block: "center" });
-        const r = tile.getBoundingClientRect();
-        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-      });
-      if (!at) return null;
-      await page.mouse.click(at.x, at.y);
+      const found = await scan({ scroll: true });
+      // Already playing: clicking again would only pause it.
+      if (found?.player) return found.player;
+      if (!found?.at) return null;
+      await page.mouse.click(found.at.x, found.at.y);
       await sleep(3000);
-      return await playerSrc();
+      return (await scan())?.player;
     };
-    const findImage = (allowLooseRatio = false) => {
-      const [w, h] = RATIO.split(":").map(Number);
-      return page.evaluate(({ before, want, hasRefs, allowLooseRatio }) => {
-        if (!location.pathname.includes("/project/")) return null;
-        const matchesAsb = (i) =>
-          i.complete && Math.max(i.naturalWidth, i.naturalHeight) > 300 &&
-          i.src.startsWith("https://flow.google.com/asb/") && !before.includes(i.src);
-        const matchesRatio = (i) => Math.abs(i.naturalWidth / i.naturalHeight / want - 1) < 0.08;
-        const a2uiImgs = [...document.querySelectorAll("flow-a2ui-message-renderer img")];
-        const a2uiHit = a2uiImgs.find((i) => matchesAsb(i) && matchesRatio(i)) ||
-          (allowLooseRatio ? a2uiImgs.find((i) => matchesAsb(i)) : null);
-        if (a2uiHit) return a2uiHit.src;
-        if (hasRefs) return null;
-        const hit = [...document.images].find((i) => matchesAsb(i) && matchesRatio(i));
-        return hit ? hit.src : null;
-      }, { before, want: w / h, hasRefs: REF_FILES.length > 0, allowLooseRatio });
-    };
+    const findImage = async (loose = false) => (await scan({ loose }))?.image;
     const waitForMedia = async () => {
       while (Date.now() < deadline) {
         await sleep(2000);
-        const state = await probe();
-        if (!state) continue;
+        const chat = await probe();
+        const media = await scan();
+        if (!chat || !media) continue;
+        const state = { ...media, ...chat };
         reply = state.reply || reply;
         if (state.question && !approved) {
           idleSince = null;
@@ -348,12 +370,28 @@ async function runOne(job) {
           const question = state.question;
           const videos = [...question.matchAll(/(?<![\d.,])(\d+(?:[.,]\d+)?)\s*video/gi)].map((m) => m[1]);
           const price = question.match(/(\d+(?:[.,]\d+)?)\s*(?:tín dụng|credit)/i);
+          const reject = () => page.click(`loc=role:radio[name="${state.vi ? "Từ chối" : "Reject"}"]`);
           if (!price || !videos.length || videos.some((n) => n !== "1")) {
-            await page.click(`loc=role:radio[name="${state.vi ? "Từ chối" : "Reject"}"]`);
+            await reject();
             fail("error", "Rejected the spend approval: " + question.slice(0, 600));
           }
+          // Until the chat names every reference, the source video could be taken for the result.
+          if (state.chips < REF_FILES.length) {
+            unnamedSince ??= Date.now();
+            if (Date.now() - unnamedSince < 20000) continue;
+            await reject();
+            fail("error", `Rejected the spend approval: the references were not attached (${state.chips} of ${REF_FILES.length})`);
+          }
+          const asked = Number(price[1].replace(",", "."));
+          creditInfo = (await fetchCredits()) || creditInfo;
+          if (creditInfo && asked > creditInfo.remaining) {
+            await reject();
+            fail("no_credits", `Not enough Flow credits (${creditInfo.remaining} available, Flow asks ${asked})`);
+          }
+          // Nothing is generated yet: with references, every tile so far is a source.
+          if (REF_FILES.length > 0) before.push(...((await scan())?.tileUrls || []));
           approved = true;
-          credits = Number(price[1].replace(",", "."));
+          credits = asked;
           await page.click(`loc=role:radio[name="${state.vi ? "Phê duyệt" : "Approve"}"]`);
           continue;
         }
@@ -417,6 +455,7 @@ async function runOne(job) {
       reply: reply.slice(0, 600),
       credits,
       approved,
+      ...(approved ? {} : { creditInfo }),
     };
   }
 }
@@ -547,6 +586,13 @@ def video_credit_cost(duration: int | None, resolution: str | None) -> int:
     dur = max(1, int(duration if duration is not None else 5))
     rate = 1 if resolution == "360p" else 3
     return dur * rate
+
+
+def video_credit_minimum(duration: int | None, resolution: str | None, mode: str | None) -> int:
+    """Credits a profile needs before it is tried. Flow alone prices an edit or extend, in its approval
+    question; the cheapest plain rate is only a lower bound for them, never a price to show.
+    An edit keeps the clip's length, so the requested duration says nothing about it."""
+    return 1 if mode == "edit" else video_credit_cost(duration, "360p" if mode else resolution)
 
 
 class ProfileCreditsStore:
@@ -832,6 +878,8 @@ def classify(code: str, reply: str, message: str = "") -> tuple[int, str]:
         return 503, message
     if code == "timeout":
         return 504, message + (f" | last Flow reply: {reply}" if reply else "")
+    if code == "no_credits":
+        return 402, message
     if code not in ("declined", "failed"):
         return 502, message
     text = unicodedata.normalize("NFC", reply).lower().replace("\u2019", "'")
@@ -842,7 +890,12 @@ def classify(code: str, reply: str, message: str = "") -> tuple[int, str]:
 
 
 def build_text(prompt: str, ratio: str, kind: str, duration: int | None, resolution: str | None,
-               background: str | None = None) -> str:
+               background: str | None = None, mode: str | None = None) -> str:
+    if mode == "edit":
+        return f"Edit the attached video (do not create a new one from scratch, 1 video): {prompt}"
+    if mode == "extend":
+        return (f"Extend the attached video by {duration} seconds, continuing seamlessly from its last frame "
+                f"(1 video). {prompt}")
     if kind == "video":
         return f"create 1 video {duration} seconds, {ratio}, {resolution}. {prompt}"
     if background == "transparent":
@@ -995,6 +1048,7 @@ class SpaceWorker:
         resolution: str | None,
         images: Sequence[tuple[bytes, str]] = (),
         background: str | None = None,
+        mode: str | None = None,
     ) -> tuple[int, dict, str, bool]:
         """Run one job in this live TaskSpace. Returns (http_status, body, outcome_code, keep_alive)."""
         if not self.alive or (self.proc is not None and self.proc.poll() is not None):
@@ -1009,14 +1063,15 @@ class SpaceWorker:
                 ref_files.append(ref_path.as_posix())
             payload = {
                 "op": "run",
-                "text": build_text(prompt, ratio, kind, duration, resolution, background),
+                "text": build_text(prompt, ratio, kind, duration, resolution, background, mode),
                 "ratio": ratio,
                 "timeout": timeout,
                 "kind": kind,
                 "out": out.as_posix(),
                 "refFiles": ref_files,
                 "reset": self.jobs_run > 0,
-                "requiredCredits": video_credit_cost(duration, resolution) if kind == "video" else 0,
+                "mode": mode,
+                "requiredCredits": video_credit_minimum(duration, resolution, mode) if kind == "video" else 0,
             }
             try:
                 result = self._call(payload, timeout=timeout + (240 if kind == "video" else 60))
@@ -1454,6 +1509,7 @@ def generate(prompt: str, ratio: str, timeout: int, kind: str, duration: int | N
              resolution: str | None, profile: str,
              images: Sequence[tuple[bytes, str]] = (),
              background: str | None = None,
+             mode: str | None = None,
              space_pool: SpacePool | None = None) -> tuple[int, dict, str]:
     """One attempt on one profile using a persistent TaskSpace from space_pool."""
     sp = space_pool or SPACES
@@ -1467,7 +1523,7 @@ def generate(prompt: str, ratio: str, timeout: int, kind: str, duration: int | N
     try:
         status, body, code, keep = worker.run_job(
             prompt, ratio, timeout, kind, duration, resolution,
-            images=images, background=background,
+            images=images, background=background, mode=mode,
         )
         ok = status == 200
         return status, body, code
@@ -1532,13 +1588,13 @@ LIVE_JOBS = _LiveJobs()
 def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | None,
             resolution: str | None, profile: str | None,
             images: Sequence[tuple[bytes, str]] = (),
-            background: str | None = None, attempt=generate,
+            background: str | None = None, mode: str | None = None, attempt=generate,
             pool: FlowPool | None = None, allowed: list[str] | None = None,
             queue_timeout: int | None = None, task_id: str | None = None,
             credits_store: ProfileCreditsStore | None = None) -> tuple[int, dict]:
     """An explicit profile is tried alone; Auto spreads across least-loaded profiles and fails over on SWITCH.
 
-    For kind == 'video', known credit balances gate profile eligibility (1 cr/s for 360p, 3 cr/s for 720p);
+    For kind == 'video', known credit balances gate profile eligibility (see video_credit_minimum);
     kind == 'image' is never gated by credits.
     """
     names = [profile] if profile else (list(allowed) if allowed is not None else selected_profiles())
@@ -1547,7 +1603,7 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
     cstore = credits_store or PROFILE_CREDITS
     remaining = list(names)
     if kind == "video":
-        needed = video_credit_cost(duration, resolution)
+        needed = video_credit_minimum(duration, resolution, mode)
         eligible: list[str] = []
         skipped_low: list[tuple[str, int]] = []
         for n in remaining:
@@ -1559,7 +1615,9 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
         if not eligible:
             best_name, best_cr = max(skipped_low, key=lambda x: x[1])
             return 402, {
-                "error": (f"profile {best_name}: not enough Flow credits for {duration}s {resolution} video "
+                "error": (f"profile {best_name}: not enough Flow credits to {mode} the video "
+                          f"(max available: {best_cr})") if mode else
+                         (f"profile {best_name}: not enough Flow credits for {duration}s {resolution} video "
                           f"(requires {needed} credits, max available: {best_cr})"),
                 "profile": best_name,
             }
@@ -1594,7 +1652,8 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
                     status, body, code = attempt(
                         prompt, ratio, timeout, kind, duration, resolution, name,
                         **({"images": images} if images else {}),
-                        **({"background": background} if background else {}))
+                        **({"background": background} if background else {}),
+                        **({"mode": mode} if mode else {}))
                 except Exception as exc:  # noqa: BLE001
                     status, body, code = 502, {"error": str(exc)}, "error"
             finally:
@@ -1619,7 +1678,8 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
 
 
 def parse_job(data: object, allowed: list[str] | None = None) -> tuple[
-    str, str, int, str, int | None, str | None, str | None, tuple[tuple[bytes, str], ...], str | None
+    str, str, int, str, int | None, str | None, str | None, tuple[tuple[bytes, str], ...], str | None,
+    str | None
 ]:
     if not isinstance(data, dict):
         raise ValueError("body must be a JSON object")
@@ -1657,7 +1717,11 @@ def parse_job(data: object, allowed: list[str] | None = None) -> tuple[
         background = raw_bg.strip().lower()
     else:
         raise ValueError("background must be auto, transparent, or opaque")
-    return prompt, ratio, min(1800, max(30, timeout)), kind, duration, resolution, profile, images, background
+    mode = data.get("mode")
+    if mode is not None and (mode not in ("edit", "extend") or kind != "video"
+                             or sum(ext in REF_VIDEO_MIMES.values() for _, ext in images) != 1):
+        raise ValueError("mode must be edit or extend, for kind video with exactly one reference video")
+    return prompt, ratio, min(1800, max(30, timeout)), kind, duration, resolution, profile, images, background, mode
 
 
 def load_env(name: str) -> str:
@@ -1792,8 +1856,8 @@ def selftest() -> None:
     assert video_credit_cost(10, "360p") == 10
     assert video_credit_cost(5, "720p") == 15
     assert video_credit_cost(10, "720p") == 30
-    assert parse_job({"prompt": "x", "ratio": "1:1", "timeout": 5}) == ("x", "1:1", 30, "image", None, None, None, (), None)
-    assert parse_job({"prompt": "x", "ratio": "9:16", "kind": "video"}) == ("x", "9:16", 240, "video", 5, "720p", None, (), None)
+    assert parse_job({"prompt": "x", "ratio": "1:1", "timeout": 5}) == ("x", "1:1", 30, "image", None, None, None, (), None, None)
+    assert parse_job({"prompt": "x", "ratio": "9:16", "kind": "video"}) == ("x", "9:16", 240, "video", 5, "720p", None, (), None, None)
     assert parse_job({"prompt": "x", "ratio": "1:1", "background": "transparent"})[8] == "transparent"
     assert parse_job({"prompt": "x", "ratio": "1:1", "background": "opaque"})[8] == "opaque"
     assert parse_job({"prompt": "x", "ratio": "1:1", "background": "auto"})[8] is None
@@ -1853,7 +1917,15 @@ def selftest() -> None:
         raise AssertionError("Expected ValueError for a 15001 character prompt")
     video = {"prompt": "x", "ratio": "16:9", "kind": "video"}
     assert parse_job({**video, "duration": 10, "resolution": "360p"})[4:6] == (10, "360p")
-    for bad in ({"prompt": " ", "ratio": "1:1"}, {"prompt": "x", "ratio": "2:1"}, [],
+    clip, still = f"data:video/mp4;base64,{mp4_b64}", f"data:image/png;base64,{png_b64}"
+    assert parse_job({**video, "images": [clip]})[9] is None
+    for mode in ("edit", "extend"):
+        assert parse_job({**video, "images": [still, clip], "mode": mode})[9] == mode
+    for bad in ({**video, "mode": "edit"}, {**video, "mode": "edit", "images": [still]},
+                {**video, "mode": "extend", "images": [clip, clip]},
+                {"prompt": "x", "ratio": "1:1", "mode": "edit", "images": [clip]},
+                *({**video, "mode": m, "images": [clip]} for m in ("", "auto", "restyle", 1, ["edit"])),
+                {"prompt": " ", "ratio": "1:1"}, {"prompt": "x", "ratio": "2:1"}, [],
                 {"prompt": "x", "ratio": "1:1", "kind": "video"}, {"prompt": "x", "ratio": "1:1", "kind": "audio"},
                 *({**video, "duration": d} for d in (0, 2, 11, "5", 5.0, True, None)),
                 *({**video, "resolution": r} for r in ("1080p", "", None))):
@@ -1905,6 +1977,10 @@ def selftest() -> None:
     finally:
         SELECTION.unlink(missing_ok=True)
     assert build_text("p", "16:9", "video", 5, "360p") == "create 1 video 5 seconds, 16:9, 360p. p"
+    edit_text = build_text("p", "16:9", "video", 5, "360p", mode="edit")
+    assert edit_text.startswith("Edit the attached video") and edit_text.endswith(": p"), edit_text
+    extend_text = build_text("p", "16:9", "video", 3, "360p", mode="extend")
+    assert extend_text.startswith("Extend the attached video by 3 seconds") and extend_text.endswith(" p"), extend_text
     for reply, status in (
             ("You don\u2019t have enough credits to make this.", 402), ("Bạn không đủ tín dụng.", 402),
             ("Insufficient AI credits", 402), ("This may violate our policies.", 400),
@@ -1917,7 +1993,7 @@ def selftest() -> None:
         assert classify("declined", reply, "m") == (status, "m: " + reply), reply
     assert classify("error", "", "Control of this task space is with the user")[0] == 503
     for code, status in (("not_signed_in", 503), ("no_access", 503), ("no_profile", 503),
-                         ("timeout", 504), ("error", 502)):
+                         ("timeout", 504), ("error", 502), ("no_credits", 402)):
         assert classify(code, "policy", "m")[0] == status, code
     assert classify("timeout", "still working", "m")[1] == "m | last Flow reply: still working"
 
@@ -2034,7 +2110,7 @@ def selftest() -> None:
             self.closed = False
             self.ref_counts: list[int] = []
 
-        def run_job(self, prompt, ratio, timeout, kind, duration, resolution, images=(), background=None):
+        def run_job(self, prompt, ratio, timeout, kind, duration, resolution, images=(), background=None, mode=None):
             self.jobs_run += 1
             self.ref_counts.append(len(images))
             time.sleep(0.01)
@@ -2117,6 +2193,21 @@ def selftest() -> None:
     st_402, b_402 = run_job("v", "16:9", 30, "video", 10, "720p", None,
                             attempt=cr_stub, pool=cr_pool, allowed=["a", "b"], credits_store=cs)
     assert st_402 == 402 and seen_cr == [], (st_402, b_402, seen_cr)
+    # Edit/extend: the estimate is a lower bound, so 10 credits are enough to ask Flow for its price...
+    for mode in ("edit", "extend"):
+        seen_kw: list[dict] = []
+        st_mode, _ = run_job("v", "16:9", 30, "video", 5, "720p", "b", mode=mode, pool=cr_pool, credits_store=cs,
+                             attempt=lambda *_a, **kw: (seen_kw.append(kw), (200, {}, "ok"))[1])
+        assert st_mode == 200 and seen_kw == [{"mode": mode}], (st_mode, seen_kw)
+        # ...and it is never stated as the price.
+        st_low, b_low = run_job("v", "16:9", 30, "video", 5, "720p", "a", mode=mode,
+                                attempt=cr_stub, pool=cr_pool, credits_store=cs)
+        assert st_low == 402 and "requires" not in b_low["error"], b_low
+    # An edit ignores the requested duration: 9 credits are not refused before asking.
+    cs.update("d", {"remaining": 9, "limit": 50, "reset_at": int(time.time()) + 3600})
+    st_edit, b_edit = run_job("v", "16:9", 30, "video", 10, "720p", "d", mode="edit", pool=cr_pool,
+                              credits_store=cs, attempt=lambda *_a, **_kw: (200, {}, "ok"))
+    assert st_edit == 200, b_edit
     # Image on profile "a" (0 credits!) MUST still succeed!
     st_img0, b_img0 = run_job("i", "1:1", 30, "image", None, None, "a",
                               attempt=cr_stub, pool=cr_pool, allowed=["a"], credits_store=cs)
