@@ -2077,15 +2077,19 @@ def video_seconds(duration: int | None) -> int:
     return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, value))
 
 
+VIDEO_EDIT_MODES = ("edit", "restyle", "\u7f16\u8f91")
+VIDEO_EXTEND_MODES = ("extend", "continue", "\u7eed\u62cd", "\u5ef6\u957f")
+
+
 def video_mode_instruction(mode: str | None, kinds: list[str]) -> str:
     """Explain the role of a reference video. Official guide: edits must say Edit @Video1, do not continue it, or they are often read as a continuation."""
     if "video" not in kinds:
         return ""
     m = (mode or "").strip().lower()
-    if m in ("edit", "restyle", "\u7f16\u8f91"):
+    if m in VIDEO_EDIT_MODES:
         return ("This is a video editing task: edit @Video1 ([\u89c6\u98911]) directly and do not extend it (Edit @Video1, do not continue it); "
                 "apply the changes below and follow @Video1's scene, action, camera movement and pacing")
-    if m in ("extend", "continue", "\u7eed\u62cd", "\u5ef6\u957f"):
+    if m in VIDEO_EXTEND_MODES:
         return ("This is a video extension task: continue from the last frame of @Video1 ([\u89c6\u98911]) (Continue seamlessly from the end of @Video1), "
                 "keep characters, clothing, scene, lighting and sound consistent, and do not repeat what @Video1 already shows")
     return ""
@@ -2922,6 +2926,19 @@ def _flow_video_options(req: VideoRequest) -> dict:
             "resolution": resolution or sizes[size][1] or "720p"}
 
 
+def _flow_video_mode(value: str | None, references: list[str]) -> str | None:
+    """"edit", "extend" or None (the prompt decides); the first two need exactly one reference video."""
+    text = (value or "").strip().lower()
+    if text in ("", "auto"):
+        return None
+    mode = "edit" if text in VIDEO_EDIT_MODES else "extend" if text in VIDEO_EXTEND_MODES else None
+    if not mode:
+        raise HTTPException(400, f"unsupported video_mode for flow-video: {value}")
+    if _reference_kinds(references).count("video") != 1:
+        raise HTTPException(400, f"video_mode {mode} needs exactly one reference video")
+    return mode
+
+
 def _flow_profiles() -> list[dict]:
     """Live ego-browser profiles with their selection, as the bridge sees them now (none is opened)."""
     token = os.environ.get("FLOW_BRIDGE_TOKEN", "").strip()
@@ -3361,14 +3378,16 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
         raw_refs = _video_references(req)
         ref_images = await asyncio.to_thread(_prepare_flow_reference_images, raw_refs) if raw_refs else []
         video_opts = _flow_video_options(req)
+        mode = _flow_video_mode(req.video_mode, ref_images)
         profile = await asyncio.to_thread(_flow_profile, req.profile)
-        options = {**video_opts, "profile": profile, **({"images": ref_images} if ref_images else {})}
+        options = {**video_opts, "profile": profile, **({"images": ref_images} if ref_images else {}),
+                   **({"mode": mode} if mode else {})}
         prompt = req.prompt
     else:
         ref_images = await asyncio.to_thread(
             _prepare_reference_images, _video_references(req))
         kinds = _reference_kinds(ref_images)
-        if (req.video_mode or "").strip().lower() in ("edit", "restyle", "\u7f16\u8f91"):
+        if (req.video_mode or "").strip().lower() in VIDEO_EDIT_MODES:
             ref_images, kinds = videos_first(ref_images, kinds)
         prompt = build_video_prompt(req, kinds)
     timeout = req.timeout or CFG.video_timeout

@@ -18,7 +18,7 @@ Tài liệu tham chiếu đầy đủ để tích hợp **Muse.ai** (`muse-spark
 | Model ID | Nguồn | Endpoint | Kiểu trả về | Ghi chú chính |
 |---|---|---|---|---|
 | `flow-image` | Google Flow | `POST /v1/images/generations`, `POST /v1/images/edits` | **Sync** (trả ảnh trực tiếp) | Tỉ lệ `16:9`, `9:16`, `1:1`, `4:3`, `3:4`. Hỗ trợ tối đa **4 ảnh tham chiếu** (chỉ ảnh, tối đa 20 MiB/ảnh, tổng 50 MiB). Không hỗ trợ `async`. |
-| `flow-video` | Google Flow | `POST /v1/videos` → poll `GET /v1/videos/{id}` | **Async** (task polling) | `3–10` giây (mặc định `5`), `360p`/`720p`, `16:9`/`9:16`. Tiêu thụ Flow credits. Hỗ trợ tối đa **4 ảnh tham chiếu** (chỉ ảnh, không nhận video/audio/PDF). |
+| `flow-video` | Google Flow | `POST /v1/videos` → poll `GET /v1/videos/{id}` | **Async** (task polling) | `3–10` giây (mặc định `5`), `360p`/`720p`, `16:9`/`9:16`. Tiêu thụ Flow credits. Hỗ trợ tối đa **4 ảnh hoặc video tham chiếu** (không nhận audio/PDF) và `video_mode` để sửa / nối dài video. |
 | `muse-image` / `muse-image-2.0` | Muse.ai | `POST /v1/images/generations`, `/v1/images/edits`, `/v1/images/tasks` | Sync hoặc Async | Hỗ trợ tới 10 tư liệu tham chiếu. |
 | `muse-video` / `muse-video-2.0` | Muse.ai | `POST /v1/videos` → poll `GET /v1/videos/{id}` | **Async** (task polling) | `4–30` giây, 6 tỉ lệ (`21:9`, `16:9`, `4:3`, `1:1`, `3:4`, `9:16`), có âm thanh, hỗ trợ `@Image1`/`@Video1`/`@Audio1` và `video_mode`. |
 | `muse-spark` | Muse.ai | `POST /v1/chat/completions`, `/v1/responses`, `/v1/messages` | Sync hoặc SSE Stream | Chấp nhận các bí danh OpenAI/Anthropic (`gpt-4o`, `claude-sonnet-4`, `gemini-2.5-pro`, ...). |
@@ -189,7 +189,16 @@ Cả **`flow-video`** lẫn **`muse-video` / `muse-video-2.0`** đều chạy th
 | `profile` | `string \| null` | `"auto"` / bỏ trống hoặc tên profile đang bật | Bỏ qua |
 | `timeout` | `int \| null` | `10–600` giây (mặc định `600`) | `10–600` giây (mặc định `600`) |
 | `images` / `videos` / `audios` / `files` | `array \| null` | Hỗ trợ tối đa **4 ảnh hoặc video tham chiếu** qua `images` / `videos` / `files` (`png`/`jpeg`/`webp`/`gif`/`heic`/`heif`/`avif`, `mp4`/`mov`/`m4v`/`webm`/`3gp`/`avi`, 40 MiB/tệp, tổng 100 MiB). Audio/tài liệu trả `400`. | Hỗ trợ tối đa 10 tư liệu (40 MiB/file, tổng 100 MiB) |
-| `video_mode` | `string \| null` | Không dùng | `"edit"` hoặc `"extend"` |
+| `video_mode` | `string \| null` | Bỏ trống / `"auto"`: tạo video mới theo prompt. `"edit"` (`"restyle"`) hoặc `"extend"` (`"continue"`): xem bên dưới. | `"edit"` hoặc `"extend"` |
+
+#### Sửa và nối dài video với `flow-video` (`video_mode`)
+
+- `"edit"` / `"restyle"`: Flow sửa chính video tham chiếu theo `prompt`; `duration` không có tác dụng.
+- `"extend"` / `"continue"`: Flow nối tiếp video tham chiếu thêm `duration` giây. File trả về gồm **video gốc rồi đến phần mới**.
+- Trả `400` (chưa tạo task) khi yêu cầu không có **đúng 1 video tham chiếu** (có thể kèm thêm ảnh), hoặc khi `video_mode` là giá trị khác.
+- Kết quả luôn là **720p**, kể cả khi yêu cầu `360p`.
+- **Giá do Flow báo khi hỏi xác nhận**, không tính theo `1 cr/s` / `3 cr/s`. Ví dụ đo ngày 2026-12-25 ở `360p` (không phải công thức): tạo video 3 giây từ ảnh `3` credit, sửa video 3 giây `12` credit, nối thêm 3 giây `9` credit.
+- Với mọi video Flow, nếu giá được hỏi cao hơn số dư vừa đọc, bridge từ chối (không tốn credit), chế độ `auto` chuyển sang profile khác; không còn profile nào thì task `failed` với lỗi `Not enough Flow credits`.
 
 #### Response (`200 OK`)
 ```json
@@ -468,7 +477,7 @@ while (true) {
 
 | HTTP Status | Ý nghĩa | Cách xử lý |
 |---|---|---|
-| `400` | Tham số không hợp lệ (ví dụ: sai `size`/`duration`/`resolution`, chưa tick profile Flow nào, truyền `async: true` cho `flow-image`, gửi quá 4 ảnh tham chiếu hoặc kèm video/audio/PDF cho Flow, vi phạm chính sách nội dung) | Kiểm tra `error.message` / `detail`; gọi `GET /v1/models` xem danh sách `profiles`. |
+| `400` | Tham số không hợp lệ (ví dụ: sai `size`/`duration`/`resolution`, chưa tick profile Flow nào, truyền `async: true` cho `flow-image`, gửi quá 4 tệp tham chiếu hoặc kèm audio/PDF cho Flow, `video_mode` của `flow-video` sai hoặc không kèm đúng 1 video, vi phạm chính sách nội dung) | Kiểm tra `error.message` / `detail`; gọi `GET /v1/models` xem danh sách `profiles`. |
 | `401` | Sai hoặc thiếu `MUSE2API_KEY` | Kiểm tra header `Authorization: Bearer ...` hoặc `x-api-key`. |
 | `402` | Tài khoản Flow hết tín dụng (`not enough credits`) | Tick thêm profile còn tín dụng trong `/admin` hoặc nạp thêm credits. |
 | `404` | Không tìm thấy `task_id` hoặc file media | Kiểm tra lại ID / file đã quá hạn `MUSE2API_MEDIA_RETENTION_DAYS`. |

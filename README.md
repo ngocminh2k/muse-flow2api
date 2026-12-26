@@ -351,10 +351,10 @@ curl -X POST "http://127.0.0.1:18610/v1/videos" \
 
 | Hạng mục | Muse (`muse-*`) | Google Flow (`flow-image` / `flow-video`) |
 |---|---|---|
-| Số lượng | Tối đa 10 tệp mỗi yêu cầu (tổng mọi trường) | Tối đa **4 ảnh** mỗi yêu cầu |
-| Dung lượng | Mỗi tệp tối đa 40 MiB; tổng tối đa 100 MiB | Mỗi ảnh tối đa **20 MiB**; tổng tối đa **50 MiB** |
+| Số lượng | Tối đa 10 tệp mỗi yêu cầu (tổng mọi trường) | Tối đa **4 ảnh hoặc video** mỗi yêu cầu |
+| Dung lượng | Mỗi tệp tối đa 40 MiB; tổng tối đa 100 MiB | Mỗi tệp tối đa **40 MiB**; tổng tối đa **100 MiB** |
 | Ảnh | `jpg`, `png`, `gif`, `webp`, `heic`, `heif`, `avif` | `jpg`, `png`, `gif`, `webp`, `heic`, `heif`, `avif` |
-| Video | `mp4`, `mov`, `webm`, `3gp` (≤ 120 giây) | Không hỗ trợ (`400`) |
+| Video | `mp4`, `mov`, `webm`, `3gp` (≤ 120 giây) | `mp4`, `mov`, `webm`, `3gp` (≤ 120 giây) |
 | Âm thanh | `mp3`, `wav`, `m4a`, `ogg`, `flac`, `aac`, `opus` | Không hỗ trợ (`400`) |
 | Tài liệu | `pdf`, `doc`, `docx` | Không hỗ trợ (`400`) |
 
