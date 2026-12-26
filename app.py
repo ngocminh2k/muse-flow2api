@@ -3209,6 +3209,7 @@ def _run_flow_image(req: ImageRequest, tid: str, timing: TaskTiming, timeout: in
                              profile=profile, images=images, background=background, task_id=tid,
                              **({"queue_timeout": queue_timeout} if queue_timeout else {}))
         store.mark_processing(tid)
+        timing.started = True
         res = convert_image_result(res, out_fmt, out_comp)
         _complete_image_task(tid, timing, res, profile=res.get("profile") or profile)
     except Exception as exc:

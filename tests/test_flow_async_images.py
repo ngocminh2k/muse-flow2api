@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 
 from fastapi import HTTPException
 
@@ -35,6 +36,7 @@ async def check(source, home):
         calls.append(dict(prompt=prompt, ratio=ratio, profile=profile, images=images,
                           background=background, task_id=task_id, queue_timeout=queue_timeout))
         assert release.wait(5), "test worker not released"
+        time.sleep(0.2)  # elapsed is rounded to 0.1 s
         if "storm" in prompt:
             error = HTTPException(400, "Flow bridge: prompt refused")
             error.profile = "flow_02"
@@ -85,6 +87,7 @@ async def check(source, home):
         done = await finish(tid)
         assert done["status"] == "completed" and done["profile"] == "flow_02", done
         assert done["url"] == done["data"][0]["url"] and done["data"][0]["profile"] == "flow_02"
+        assert done["elapsed"] > 0, done
         assert len(calls) == 1 and calls[0]["prompt"] == "a paper boat"
         assert calls[0]["background"] == "transparent" and calls[0]["task_id"] == tid
         assert calls[0]["queue_timeout"] == 3600
@@ -116,6 +119,8 @@ async def check(source, home):
         sync = await client.post("/v1/images/generations", json={"model": "flow-image", "prompt": "a lake"})
         assert sync.status_code == 200 and sync.json()["data"][0]["profile"] == "flow_02", sync.body
         assert calls[-1]["queue_timeout"] is None
+        synced = [t for t in module.store.snapshot_tasks() if t.get("url") == sync.json()["data"][0]["url"]]
+        assert synced and synced[0]["elapsed"] > 0, synced
         print("flow_failure=PASS sync_path=PASS")
 
         sent = []
