@@ -2961,6 +2961,14 @@ def _flow_profile(value: str | None) -> str | None:
     return value
 
 
+FLOW_MAX_PROMPT = 15000  # same as MAX_PROMPT in tools/flow_bridge.py
+
+
+def _check_flow_prompt(prompt: str) -> None:
+    if len(prompt) > FLOW_MAX_PROMPT:
+        raise HTTPException(400, f"Google Flow prompts are limited to {FLOW_MAX_PROMPT} characters")
+
+
 FLOW_MAX_REFERENCE_IMAGES = 4
 FLOW_MAX_REFERENCE_IMAGE_BYTES = 40 * 1024 * 1024
 FLOW_MAX_REFERENCE_TOTAL_BYTES = 100 * 1024 * 1024
@@ -3116,6 +3124,7 @@ async def images_generations(req: ImageRequest, _=Depends(auth)):
     out_fmt, out_comp, bg = _resolve_image_output(req)
     resolved_model = resolve_model(req.model)
     if resolved_model == "flow-image" and not req.async_:
+        _check_flow_prompt(req.prompt)
         raw_refs = _image_references(req)
         ref_images = await _run_flow_thread(_prepare_flow_reference_images, raw_refs) if raw_refs else []
         profile = await _run_flow_thread(_flow_profile, req.profile)
@@ -3289,6 +3298,7 @@ async def images_edits(request: Request, _=Depends(auth)):
     if resolved_model == "flow-image":
         if req_obj.async_:
             raise HTTPException(400, "flow-image does not support async tasks")
+        _check_flow_prompt(req_obj.prompt)
         ref_image_data = await _run_flow_thread(
             _prepare_flow_reference_images, ref_image_data)
         flow_prof = await _run_flow_thread(_flow_profile, req_obj.profile)
@@ -3347,6 +3357,7 @@ async def images_edits(request: Request, _=Depends(auth)):
 async def create_video(req: VideoRequest, _=Depends(auth)):
     flow = resolve_model(req.model) == "flow-video"
     if flow:
+        _check_flow_prompt(req.prompt)
         raw_refs = _video_references(req)
         ref_images = await asyncio.to_thread(_prepare_flow_reference_images, raw_refs) if raw_refs else []
         video_opts = _flow_video_options(req)
@@ -5046,7 +5057,7 @@ async def admin_check_flow_credits(_=Depends(auth)):
 
 @app.put("/admin/flow/profiles")
 def admin_set_flow_profiles(req: FlowProfilesRequest, _=Depends(auth)):
-    known = [p for p in _flow_profiles() if p["id"] and not p["isDefault"]]
+    known = [p for p in _flow_profiles() if p["id"]]
     if unknown := sorted(set(req.selected) - {p["id"] for p in known}):
         raise HTTPException(400, "unknown Flow profile: " + ", ".join(unknown))
     selected = [{"id": p["id"], "name": p["name"]} for p in known if p["id"] in req.selected]
