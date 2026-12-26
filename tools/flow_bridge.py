@@ -74,7 +74,7 @@ _PROFILES_INFLIGHT: tuple[threading.Event, list] | None = None
 _PROFILES_CACHE: tuple[float, list[dict]] | None = None
 
 # Auto moves to the next profile only for these: nothing was generated or charged.
-SWITCH = ("not_signed_in", "no_access", "no_profile", "no_credits")
+SWITCH = ("not_signed_in", "no_access", "no_profile", "no_credits", "needs_consent")
 NO_PROFILE = "no Flow profile is selected: tick at least one in the admin UI under Flow accounts"
 NO_CREDITS = re.compile(r"(?:not|n't) (?:have )?enough (?:\w+ )?credits|insufficient (?:\w+ )?credits"
                         r"|out of (?:\w+ )?credits|không (?:có )?đủ (?:số )?tín dụng|hết tín dụng")
@@ -203,22 +203,28 @@ async function fetchCredits() {
   }
 }
 
-async function dismissMediaConsentDialog() {
+// Accepting Google's upload terms is the owner's decision: without it, nothing is clicked.
+async function dismissMediaConsentDialog(accept) {
+  let asked = false;
   try {
-    return await page.evaluate(() => {
+    asked = await page.evaluate((accept) => {
       const btns = [...document.querySelectorAll("mat-dialog-container button, [role='dialog'] button")];
       if (!btns.length) return false;
+      const text = (b) => (b.innerText || "").normalize("NFC").trim();
       const target =
-        btns.find((b) => /do not show again|không hiển thị lại/i.test(b.innerText || "")) ||
-        btns.find((b) => /i agree|tôi đồng ý|^agree$|^đồng ý$/i.test((b.innerText || "").trim()));
+        btns.find((b) => /do not show again|không hiển thị lại/i.test(text(b))) ||
+        btns.find((b) => /i agree|tôi đồng ý|^agree$|^đồng ý$/i.test(text(b)));
       if (target) {
-        target.click();
+        if (accept) target.click();
         return true;
       }
       return false;
-    });
-  } catch {
-    return false;
+    }, accept);
+  } catch {}
+  if (asked && !accept) {
+    fail("needs_consent", "Flow asks to accept its upload terms: open https://flow.google.com with this profile, "
+      + "add a file and accept once (images and videos are asked separately), or turn on accepting the terms "
+      + "in the admin page under Flow accounts");
   }
 }
 
@@ -263,13 +269,13 @@ async function runOne(job) {
       }
       // First-time video upload pops a "Rights to use this video" Material dialog.
       await sleep(700);
-      await dismissMediaConsentDialog();
+      await dismissMediaConsentDialog(job.acceptTerms);
       const hasVideoRef = REF_FILES.some((f) => /\.(mp4|mov|m4v|3gp|avi|webm)$/i.test(f));
       const waitUploadMs = hasVideoRef ? 60000 : 30000;
       const uploadDeadline = Date.now() + waitUploadMs;
       let attached = false;
       while (Date.now() < uploadDeadline) {
-        await dismissMediaConsentDialog();
+        await dismissMediaConsentDialog(job.acceptTerms);
         attached = await page.evaluate((expected) => {
           const imgChips = [...document.querySelectorAll("flow-static-image-chip img.chip-image")];
           const vidChips = [...document.querySelectorAll("flow-static-video-chip video.chip-video")];
@@ -287,6 +293,7 @@ async function runOne(job) {
         fail("error", "Timed out waiting for reference files to attach in Flow");
       }
       await sleep(500);
+      await dismissMediaConsentDialog(job.acceptTerms); // it can show up late
     }
     await page.click(box);
     await page.keyboard.insertText(TEXT);
@@ -448,7 +455,12 @@ async function runOne(job) {
     const [head, b64] = dataUrl.split(",", 2);
     await fs.writeFile(OUT, Buffer.from(b64, "base64"));
     return { mime: head.slice(5).split(";")[0] };
-  } catch (err) {
+  } catch (failure) {
+    let err = failure;
+    if (REF_FILES.length && !job.acceptTerms && !approved) {
+      // A dialog that came late is the real cause, not the step that timed out behind it.
+      try { await dismissMediaConsentDialog(false); } catch (consent) { err = consent; }
+    }
     return {
       error: String((err && err.message) || err),
       code: (err && err.flow) || "error",
@@ -874,7 +886,7 @@ def classify(code: str, reply: str, message: str = "") -> tuple[int, str]:
     """HTTP status and message for a failed attempt; reply is Flow's own text."""
     if TAKEOVER.search(message.lower()):
         return 503, message
-    if code in ("not_signed_in", "no_access", "no_profile"):
+    if code in ("not_signed_in", "no_access", "no_profile", "needs_consent"):
         return 503, message
     if code == "timeout":
         return 504, message + (f" | last Flow reply: {reply}" if reply else "")
@@ -887,6 +899,14 @@ def classify(code: str, reply: str, message: str = "") -> tuple[int, str]:
                                                   (FAILURE, 502), (CANNOT, 400))
                    if pattern.search(text)), 502)
     return status, f"{message}: {reply}"
+
+
+def accept_terms() -> bool:
+    """The owner's saved consent to Google's upload terms; off unless the file says true."""
+    try:
+        return json.loads(SETTINGS.read_text(encoding="utf-8"))["accept_terms"] is True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def build_text(prompt: str, ratio: str, kind: str, duration: int | None, resolution: str | None,
@@ -1070,6 +1090,7 @@ class SpaceWorker:
                 "out": out.as_posix(),
                 "refFiles": ref_files,
                 "reset": self.jobs_run > 0,
+                "acceptTerms": accept_terms(),  # read per job: no restart needed
                 "mode": mode,
                 "requiredCredits": video_credit_minimum(duration, resolution, mode) if kind == "video" else 0,
             }
@@ -1758,6 +1779,7 @@ def load_int_env(name: str, default: int, minimum: int = 1, maximum: int = 64) -
 
 PROFILES = [p.strip() for p in (load_env("FLOW_PROFILES") or DEFAULT_PROFILES).split(",") if p.strip()]
 SELECTION = Path(__file__).resolve().parent.parent / "data" / "flow_profiles.json"  # written by app.py
+SETTINGS = SELECTION.with_name("flow_settings.json")  # written by app.py
 QUEUE_TIMEOUT = load_int_env("FLOW_QUEUE_TIMEOUT", DEFAULT_QUEUE_TIMEOUT, 30, 3600)
 PROFILES_CACHE_TTL = float(load_int_env("FLOW_PROFILES_CACHE_TTL", int(DEFAULT_PROFILES_CACHE_TTL), 0, 60))
 PROFILE_COOLDOWN = float(load_int_env("FLOW_PROFILE_COOLDOWN", DEFAULT_PROFILE_COOLDOWN, 0, 3600))
@@ -1850,8 +1872,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def selftest() -> None:
-    global SELECTION
+    global SELECTION, SETTINGS
     SELECTION = Path(tempfile.gettempdir(), f"no-selection-{uuid.uuid4().hex}.json")  # ignore the real one
+    SETTINGS = SELECTION.with_name(f"no-settings-{uuid.uuid4().hex}.json")
     live = [{"id": n, "name": n, "isDefault": False} for n in PROFILES]
     globals()["ego_profiles"] = lambda max_age=0.0: [dict(p) for p in live]  # never the real browser
     hostile = 'a "b" \'c\' `d` ${process.exit(1)}\n\\ </script> \u2028 tiếng Việt'
@@ -2014,6 +2037,27 @@ def selftest() -> None:
                          ("timeout", 504), ("error", 502), ("no_credits", 402)):
         assert classify(code, "policy", "m")[0] == status, code
     assert classify("timeout", "still working", "m")[1] == "m | last Flow reply: still working"
+
+    # Upload terms: off unless the saved value is true, read again for each job.
+    worker = SpaceWorker.__new__(SpaceWorker)
+    worker.profile, worker.proc, worker.jobs_run = "a", None, 0
+    sent: list[bool] = []
+
+    def consent_call(payload, timeout):
+        sent.append(payload["acceptTerms"])
+        return {"error": "Flow asks to accept its upload terms", "code": "needs_consent"}
+
+    worker._call = consent_call
+    try:
+        for text in (None, "junk", "[]", '{"accept_terms": "true"}', '{"accept_terms": true}'):
+            if text is not None:
+                SETTINGS.write_text(text, encoding="utf-8")
+            worker.alive = True
+            status, _, code, keep = worker.run_job("x", "1:1", 60, "image", None, None)
+            assert (status, code, keep, worker.alive) == (503, "needs_consent", False, False)
+    finally:
+        SETTINGS.unlink(missing_ok=True)
+    assert sent == [False, False, False, False, True] and "needs_consent" in SWITCH
 
     def tried(codes, profile=None):
         seen = []

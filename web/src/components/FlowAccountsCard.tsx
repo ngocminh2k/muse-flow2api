@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
+import { Switch } from "@/components/ui/switch"
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
 import type { Lang } from "@/lib/types"
@@ -22,6 +23,16 @@ interface FlowProfile {
   credits_error?: string | null
 }
 
+interface FlowSettings {
+  remove_logo: boolean
+  accept_terms: boolean
+}
+
+const SWITCHES = [
+  { key: "remove_logo", label: "flow_remove_logo_label", desc: "flow_remove_logo_desc" },
+  { key: "accept_terms", label: "flow_accept_terms_label", desc: "flow_accept_terms_desc" },
+] as const
+
 interface FlowAccountsCardProps {
   api: ApiFn
   lang: Lang
@@ -34,6 +45,9 @@ export function FlowAccountsCard({ api, lang, tr }: FlowAccountsCardProps) {
   const [busy, setBusy] = useState(false)
   const [checkingCredits, setCheckingCredits] = useState(false)
   const seq = useRef(0) // a slow poll must not overwrite a newer answer
+  const [settings, setSettings] = useState<FlowSettings | null>(null)
+  const [savingSettings, setSavingSettings] = useState(false)
+  const settingsSeq = useRef(0)
 
   const request = useCallback(
     async (body?: { selected: string[] }) => {
@@ -46,12 +60,34 @@ export function FlowAccountsCard({ api, lang, tr }: FlowAccountsCardProps) {
     [api]
   )
 
+  // Saved by the app, so it loads even when the bridge is down.
+  const requestSettings = useCallback(
+    async (body?: Partial<FlowSettings>) => {
+      const mine = ++settingsSeq.current
+      const res = await api<FlowSettings>("/admin/flow/settings", body ? { method: "PUT", body } : {})
+      if (mine === settingsSeq.current) setSettings(res)
+    },
+    [api]
+  )
+
+  const saveSetting = async (body: Partial<FlowSettings>) => {
+    setSavingSettings(true)
+    try {
+      await requestSettings(body) // the switch only moves once the server saved it
+    } catch (err) {
+      toast.error(err instanceof Error ? translateServerMessage(err.message, lang) : "Error")
+    } finally {
+      setSavingSettings(false)
+    }
+  }
+
   const refresh = useCallback(() => {
+    requestSettings().catch(() => setSettings(null)) // unknown: the switches are disabled
     request().catch((err) => {
       setProfiles(null) // never show a stale list
       setError(err instanceof Error ? err.message : "Error")
     })
-  }, [request])
+  }, [request, requestSettings])
 
   const checkCredits = async () => {
     setCheckingCredits(true)
@@ -159,6 +195,21 @@ export function FlowAccountsCard({ api, lang, tr }: FlowAccountsCardProps) {
         {profiles && !profiles.some((p) => p.selected && !p.missing) && (
           <p className="text-amber-700 dark:text-amber-300">{tr("flow_accounts_none")}</p>
         )}
+        {SWITCHES.map(({ key, label, desc }) => (
+          <div key={key} className="flex items-start justify-between gap-3 rounded-lg border bg-muted/20 p-3">
+            <label htmlFor={`flow-${key}`} className="space-y-1 min-w-0">
+              <div className="font-medium">{tr(label)}</div>
+              <p className="text-[11px] text-muted-foreground leading-relaxed">{tr(desc)}</p>
+            </label>
+            <Switch
+              id={`flow-${key}`}
+              checked={settings?.[key] ?? false}
+              disabled={!settings || savingSettings}
+              onCheckedChange={(v) => void saveSetting({ [key]: v })}
+              data-testid={`flow-${key}-switch`}
+            />
+          </div>
+        ))}
       </CardContent>
     </Card>
   )
