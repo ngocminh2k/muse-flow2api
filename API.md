@@ -44,6 +44,7 @@ Tài liệu tham chiếu đầy đủ để tích hợp **Muse.ai** (`muse-spark
 | `POST` | `/v1/responses` | OpenAI Responses API |
 | `POST` | `/v1/messages` | Anthropic Messages API (hỗ trợ SSE streaming) |
 | `GET` / `PUT` | `/admin/flow/profiles` | Xem / chọn danh sách profile `ego lite` cho Google Flow |
+| `GET` / `PUT` | `/admin/flow/settings` | Xem / bật tắt xóa logo Gemini và tự chấp nhận điều khoản tải lên (cả hai mặc định tắt) |
 | `POST` | `/mcp` | MCP Server (JSON-RPC 2.0, bật qua `MUSE2API_MCP_ENABLED=1`) |
 
 ---
@@ -301,6 +302,14 @@ Trả về danh sách trực tiếp tất cả profile từ `ego-browser` cùng 
 ### `POST /admin/flow/credits`
 Chủ động kiểm tra lại số dư credit hiện tại của các profile Flow đang được chọn trên `ego-browser` và trả về danh sách `profiles` đã cập nhật. *(Credit chỉ chặn `flow-video` theo mức `360p = 1 cr/s`, `720p = 3 cr/s`; không bao giờ chặn `flow-image`.)*
 
+### `GET` / `PUT /admin/flow/settings`
+Hai công tắc, **mặc định đều tắt**, bật tại thẻ **Tài khoản Flow** trên `/admin` hoặc qua `PUT` (gửi một hoặc cả hai, chỉ nhận `true` / `false`); lưu vào `data/flow_settings.json`:
+```json
+{"remove_logo": false, "accept_terms": false}
+```
+- `remove_logo`: bật thì xóa logo Gemini hiển thị khỏi ảnh/video Flow; tắt thì lưu đúng tệp Flow trả về (trước bước chuyển đổi định dạng nếu bạn yêu cầu).
+- `accept_terms`: bật thì bridge tự chấp nhận điều khoản tải lên của Google; tắt thì khi Flow hỏi, job kết thúc với `needs_consent` (`503`) mà không bấm gì. Khi đó hãy mở https://flow.google.com bằng profile đó, thêm tệp và chấp nhận một lần (ảnh và video được hỏi riêng), hoặc bật công tắc. Ở chế độ `auto`, bridge chuyển sang profile tiếp theo.
+
 ### `PUT /admin/flow/profiles`
 Cập nhật danh sách profile ID được phép dùng cho `flow-image` và `flow-video` (lưu vào `data/flow_profiles.json`):
 ```json
@@ -484,12 +493,12 @@ while (true) {
 | `409` | Dùng lại `Idempotency-Key` với payload khác (trên `/v1/images/tasks`) | Đổi `Idempotency-Key` mới cho request mới. |
 | `429` | Hàng đợi Flow vượt quá `FLOW_MAX_QUEUE` / chờ hết `FLOW_QUEUE_TIMEOUT`, hoặc hàng đợi ảnh Muse đã đầy | Bridge chạy **song song** tới `FLOW_MAX_CONCURRENCY` (mặc định `4`) và tự xếp hàng FIFO tới `FLOW_MAX_QUEUE` (mặc định `128`). Nếu vẫn nhận `429`, giảm nhịp gửi hoặc tăng các biến `FLOW_MAX_*` trong `.env`. |
 | `502` | Upstream Muse/Flow trả lỗi hoặc tạo thất bại | Đọc nội dung `error` và retry nếu là lỗi tạm thời. |
-| `503` | Flow bridge chưa chạy / thiếu `FLOW_BRIDGE_TOKEN` / profile chưa đăng nhập Google Flow / không có tài khoản Muse khả dụng | Chạy `run.bat` (hoặc `python tools/flow_bridge.py`), kiểm tra `FLOW_BRIDGE_TOKEN` trong `.env` và đăng nhập lại profile trong `ego lite`. |
+| `503` | Flow bridge chưa chạy / thiếu `FLOW_BRIDGE_TOKEN` / profile chưa đăng nhập Google Flow / Flow đòi chấp nhận điều khoản tải lên khi `accept_terms` đang tắt (`needs_consent`) / không có tài khoản Muse khả dụng | Chạy `run.bat` (hoặc `python tools/flow_bridge.py`), kiểm tra `FLOW_BRIDGE_TOKEN` trong `.env` và đăng nhập lại profile trong `ego lite`. |
 | `504` | Quá thời gian chờ (`timeout`) | Tăng `timeout` (tối đa `600` giây) và kiểm tra trình duyệt `ego lite`. |
 
 ### Những điểm cần nhớ để tích hợp nhanh không bị vấp
 1. **Chạy song song, giữ ấm TaskSpace & xếp hàng FIFO**: `tools/flow_bridge.py` chạy **song song nhiều job Flow cùng lúc** (mặc định `FLOW_MAX_CONCURRENCY=4`, tối đa `FLOW_MAX_PER_PROFILE=2` job mỗi profile), **giữ nguyên TaskSpace `ego-browser` đang mở** chừng nào hàng chờ vẫn còn (hoặc trong khoảng `FLOW_SPACE_IDLE_TTL=60` giây) để gửi trực tiếp job kế tiếp vào giao diện Flow mà không mất thời gian đóng/mở lại trình duyệt. Hàng đợi chờ FIFO hỗ trợ tới `FLOW_MAX_QUEUE=128` request; theo dõi trạng thái trực tiếp tại `GET http://127.0.0.1:18701/status`.
-2. **Tự động xóa logo Gemini hiển thị (giữ nguyên SynthID)**: Mọi ảnh (`flow-image`, cả RGB lẫn RGBA không nền) và video (`flow-video`) sinh từ Google Flow được tự động xóa sạch logo ngôi sao Gemini hiển thị bằng reverse alpha blending trước khi lưu và trả về (không chạm vào dấu chìm AI SynthID hay ảnh từ Muse).
+2. **Tự động xóa logo Gemini hiển thị (giữ nguyên SynthID)**: Mặc định **tắt**; khi bật `remove_logo` (thẻ **Tài khoản Flow** trên `/admin` hoặc `PUT /admin/flow/settings`), mọi ảnh (`flow-image`, cả RGB lẫn RGBA không nền) và video (`flow-video`) sinh từ Google Flow được tự động xóa sạch logo ngôi sao Gemini hiển thị bằng reverse alpha blending trước khi lưu và trả về (không chạm vào dấu chìm AI SynthID hay ảnh từ Muse).
 3. **Đặt HTTP client timeout đủ dài cho `flow-image`**: Khi gọi `POST /v1/images/generations` với `flow-image` ở chế độ **đồng bộ** (không có `async: true`), hãy đặt timeout phía client tối thiểu `180–300` giây (tăng thêm nếu gửi lô lớn để có thời gian chờ trong hàng đợi).
 4. **`flow-video` luôn là bất đồng bộ**: `POST /v1/videos` trả ngay `task_id`; bạn có thể gửi nhiều `POST /v1/videos` song song rồi poll từng `GET /v1/videos/{task_id}`.
 5. **Kiểm tra nhanh trước khi gọi**: Gọi `GET /v1/models` — nếu mục `flow-image` có `"profiles": [...]` không rỗng và không có `profiles_error`, hệ thống Flow đã sẵn sàng 100%.

@@ -57,7 +57,7 @@ from fastapi import (Body, Depends, FastAPI, Header, HTTPException, Request,
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
-from pydantic import ValidationError, model_validator, BaseModel, Field, SecretStr, field_validator
+from pydantic import ValidationError, model_validator, BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from concurrent.futures import ThreadPoolExecutor
 from config import CFG
@@ -507,6 +507,9 @@ async def _validation_exc(request: Request, exc: RequestValidationError):
 
 # Saved Google Flow profile selection; tools/flow_bridge.py reads it and owns the live ego-browser list
 FLOW_PROFILES_FILE = os.path.join(CFG.data_dir, "flow_profiles.json")
+# Owner's Flow switches, off unless saved as true; tools/flow_bridge.py reads accept_terms
+FLOW_SETTINGS_FILE = os.path.join(CFG.data_dir, "flow_settings.json")
+_FLOW_SETTINGS_LOCK = threading.Lock()
 
 MODELS = [
     {"id": "muse-spark", "object": "model", "owned_by": "muse",
@@ -2968,6 +2971,17 @@ def _flow_video_mode(value: str | None, references: list[str]) -> str | None:
     return mode
 
 
+def _flow_settings() -> dict[str, bool]:
+    try:
+        with open(FLOW_SETTINGS_FILE, encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        saved = None
+    if not isinstance(saved, dict):
+        saved = {}
+    return {key: saved.get(key) is True for key in ("remove_logo", "accept_terms")}
+
+
 def _flow_profiles() -> list[dict]:
     """Live ego-browser profiles with their selection, as the bridge sees them now (none is opened)."""
     token = os.environ.get("FLOW_BRIDGE_TOKEN", "").strip()
@@ -3144,7 +3158,7 @@ def _flow_generate(prompt: str, ratio: str, timeout: int, kind: str = "image",
         f.write(data)
     data_size = len(data)
     try:
-        if remove_gemini_logo_file(path, kind=kind):
+        if _flow_settings()["remove_logo"] and remove_gemini_logo_file(path, kind=kind):
             data_size = os.path.getsize(path)
     except Exception as exc:  # noqa: BLE001 - logo cleanup is best effort, never fail generation
         log.warning("Flow Gemini logo removal skipped for %s (%s): %s", name, kind, exc)
@@ -5100,6 +5114,32 @@ def admin_status(_=Depends(auth)):
 # ------------------------- Admin: account pool -------------------------
 class FlowProfilesRequest(BaseModel):
     selected: list[str]  # ego-browser profile ids
+
+
+class FlowSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Either may be left out; an explicit null is refused like any other non-boolean.
+    remove_logo: bool = Field(None, strict=True)
+    accept_terms: bool = Field(None, strict=True)
+
+
+@app.get("/admin/flow/settings")
+def admin_get_flow_settings(_=Depends(auth)):
+    return _flow_settings()
+
+
+@app.put("/admin/flow/settings")
+def admin_set_flow_settings(req: FlowSettingsRequest, _=Depends(auth)):
+    changes = req.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(400, "send remove_logo, accept_terms or both")
+    with _FLOW_SETTINGS_LOCK:
+        settings = {**_flow_settings(), **changes}
+        tmp = f"{FLOW_SETTINGS_FILE}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(settings, f)
+        os.replace(tmp, FLOW_SETTINGS_FILE)
+    return settings
 
 
 @app.get("/admin/flow/profiles")
