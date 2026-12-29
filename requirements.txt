@@ -5,3 +5,4 @@ requests>=2.32
 curl_cffi>=0.7.0
 websocket-client>=1.8
 python-multipart>=0.0.9
+Pillow>=10.0

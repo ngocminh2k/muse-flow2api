@@ -31,6 +31,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 import type { ConfirmState, TextPromptState } from "@/components/ConfirmDialog"
+import { FlowAccountsCard } from "@/components/FlowAccountsCard"
 import { InfoHint } from "@/components/InfoHint"
 import { PaginationBar } from "@/components/PaginationBar"
 import { StatCard } from "@/components/StatCard"
@@ -858,6 +859,8 @@ export function PoolTab({
         <StatCard label={tr("stat_bad")} value={stats.error ?? 0} icon={XCircle} tone="danger" />
         <StatCard label={tr("stat_disabled")} value={stats.disabled ?? 0} icon={PauseCircle} tone="warning" />
       </div>
+
+      <FlowAccountsCard api={api} lang={lang} tr={tr} />
 
       <div
         data-testid="pool-video-capacity"

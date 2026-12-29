@@ -8,7 +8,8 @@ export interface PollResponse {
   queue_elapsed?: number
   url?: string
   video?: { url?: string }
-  data?: Array<{ url?: string; b64_json?: string; bytes?: number }>
+  profile?: string
+  data?: Array<{ url?: string; b64_json?: string; bytes?: number; profile?: string }>
   result?: { url?: string; bytes?: number }
 }
 

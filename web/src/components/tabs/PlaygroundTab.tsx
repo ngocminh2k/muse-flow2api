@@ -61,9 +61,12 @@ interface PlaygroundTabProps {
 }
 
 type StudioMode = "video" | "image"
+type Engine = "muse" | "flow"
 type VideoMode = "auto" | "edit" | "extend"
 type RefKind = "image" | "video" | "audio" | "document"
 type ResponseFormat = "url" | "b64_json"
+type OutputFormat = "auto" | "png" | "jpeg" | "webp"
+type ImageBackground = "auto" | "transparent" | "opaque"
 type StudioJobStatus = "waiting" | "queued" | "processing" | "completed" | "failed"
 
 interface RefItem {
@@ -83,6 +86,7 @@ interface StageItem {
   elapsedSec?: string
   bytes?: number
   error?: string
+  profile?: string
   request?: Record<string, unknown>
   raw?: unknown
   prompt?: string
@@ -101,6 +105,7 @@ interface StudioJob {
   url?: string
   bytes?: number
   error?: string
+  profile?: string
   request?: Record<string, unknown>
   raw?: unknown
 }
@@ -138,12 +143,21 @@ const DURATION_PRESETS = [5, 10, 15, 30] as const
 const VIDEO_MODELS = ["muse-video-2.0", "muse-video"] as const
 const IMAGE_MODELS = ["muse-image-2.0", "muse-image"] as const
 const VIDEO_RESOLUTIONS = ["auto", "720p", "1080p"] as const
+const FLOW_MAX_REFS = 4
+const FLOW_MAX_REF_BYTES = 40 * 1024 * 1024
+const FLOW_MAX_REF_TOTAL_BYTES = 100 * 1024 * 1024
+const FLOW_REF_ACCEPT =
+  "image/*,.png,.jpg,.jpeg,.webp,.gif,.heic,.heif,.avif,video/mp4,video/quicktime,video/webm,video/3gpp,.mp4,.mov,.m4v,.webm,.3gp"
+// flow-video limits mirror app._flow_video_options
+const FLOW_RATIOS = VIDEO_RATIOS.slice(0, 2)
+const FLOW_DURATION_PRESETS = [3, 5, 8, 10] as const
+const FLOW_RESOLUTIONS = ["360p", "720p"] as const
 
 function detectRefKindFromMimeOrName(mime: string, name: string): RefKind | null {
   const m = (mime || "").toLowerCase()
   const lower = (name || "").toLowerCase().split("?", 1)[0]
-  if (m.startsWith("image/") || /\.(png|jpe?g|webp|gif|heic|heif)$/.test(lower)) return "image"
-  if (m.startsWith("video/") || /\.(mp4|webm|mov|m4v)$/.test(lower)) return "video"
+  if (m.startsWith("image/") || /\.(png|jpe?g|webp|gif|heic|heif|avif)$/.test(lower)) return "image"
+  if (m.startsWith("video/") || /\.(mp4|webm|mov|m4v|3gp)$/.test(lower)) return "video"
   if (m.startsWith("audio/") || /\.(mp3|wav|m4a|ogg|flac|aac)$/.test(lower)) return "audio"
   if (m === "application/pdf" || lower.endsWith(".pdf")) return "document"
   return null
@@ -310,6 +324,62 @@ export function PlaygroundTab({
     "",
     (v): v is string => typeof v === "string"
   )
+  const [outputFormat, setOutputFormat] = useState<OutputFormat>("auto")
+  const [imageBg, setImageBg] = useState<ImageBackground>("auto")
+  const [engine, setEngine] = useState<Engine>("muse")
+  // flow-video keeps its own options so the Muse values stay untouched.
+  const [flow, setFlow] = useState({ ratio: "16:9", duration: "5", resolution: "360p" })
+  const isFlow = engine === "flow"
+  const isFlowVideo = isFlow && mode === "video"
+  const curRatio = isFlowVideo ? flow.ratio : ratio
+  const curDuration = isFlowVideo ? flow.duration : duration
+  const curResolution = isFlowVideo ? flow.resolution : resolution
+  const [flowProfile, setFlowProfile] = useState("auto")
+  const [flowProfiles, setFlowProfiles] = useState<string[]>([])
+  const [flowError, setFlowError] = useState("")
+  const [minDur, maxDur] = isFlowVideo ? [3, 10] : [4, 30]
+  const curMaxRefs = isFlow ? FLOW_MAX_REFS : MAX_REFS
+  const curMaxRefBytes = isFlow ? FLOW_MAX_REF_BYTES : MAX_REF_BYTES
+  const curMaxRefTotalBytes = isFlow ? FLOW_MAX_REF_TOTAL_BYTES : MAX_REF_TOTAL_BYTES
+
+  const pickRatio = (v: string) => (isFlowVideo ? setFlow((f) => ({ ...f, ratio: v })) : setRatio(v))
+  const pickDuration = (v: string) => (isFlowVideo ? setFlow((f) => ({ ...f, duration: v })) : setDuration(v))
+  const pickResolution = (v: string) => (isFlowVideo ? setFlow((f) => ({ ...f, resolution: v })) : setResolution(v))
+  const pickEngine = (v: Engine) => {
+    if (v === "flow") {
+      setFlow({ ratio: ratio === "9:16" ? "9:16" : "16:9", duration: "5", resolution: "360p" })
+      if (urlKind !== "image" && urlKind !== "video") setUrlKind("image")
+      const filtered = refs.filter((r) => r.kind === "image" || r.kind === "video").slice(0, FLOW_MAX_REFS)
+      if (filtered.length !== refs.length) {
+        setRefs(filtered)
+        toast.info(tr("studio_toast_flow_refs_trimmed", { n: FLOW_MAX_REFS }))
+      }
+    }
+    setEngine(v)
+  }
+
+  // Asked again on open, on window focus and when the dropdown opens: the list is live.
+  const loadFlowProfiles = useCallback(() => {
+    api<{ data?: Array<{ id: string; profiles?: string[]; profiles_error?: string }> }>("/v1/models")
+      .then((res) => {
+        const flow = res.data?.find((m) => m.id === "flow-video")
+        const names = flow?.profiles ?? []
+        setFlowProfiles(names)
+        setFlowError(flow?.profiles_error ?? "")
+        setFlowProfile((v) => (v === "auto" || names.includes(v) ? v : "auto"))
+      })
+      .catch((err) => {
+        setFlowProfiles([])
+        setFlowError(err instanceof Error ? err.message : "Error")
+      })
+  }, [api])
+
+  useEffect(() => {
+    loadFlowProfiles()
+    window.addEventListener("focus", loadFlowProfiles)
+    return () => window.removeEventListener("focus", loadFlowProfiles)
+  }, [loadFlowProfiles])
+
   const [parallelLimit, setParallelLimit] = usePersistedState<number>(
     "muse2api_studio_parallel",
     3,
@@ -517,7 +587,7 @@ export function PlaygroundTab({
 
   const readFiles = (files: FileList | null) => {
     if (!files || !files.length) return
-    let slots = Math.max(0, MAX_REFS - refs.length)
+    let slots = Math.max(0, curMaxRefs - refs.length)
     let totalBytes = refs.reduce((sum, item) => sum + item.bytes, 0)
     let warnedLimit = false
     let warnedTotal = false
@@ -525,27 +595,27 @@ export function PlaygroundTab({
 
     Array.from(files).forEach((file) => {
       const kind = detectRefKindFromMimeOrName(file.type, file.name)
-      if (!kind) {
+      if (!kind || (isFlow && kind !== "image" && kind !== "video")) {
         if (!warnedType) {
-          toast.error(tr("studio_toast_ref_type"))
+          toast.error(tr(isFlow ? "studio_toast_flow_image_only" : "studio_toast_ref_type"))
           warnedType = true
         }
         return
       }
-      if (file.size > MAX_REF_BYTES) {
-        toast.error(tr("studio_toast_ref_size"))
+      if (file.size > curMaxRefBytes) {
+        toast.error(tr(isFlow ? "studio_toast_flow_ref_size" : "studio_toast_ref_size"))
         return
       }
       if (slots <= 0) {
         if (!warnedLimit) {
-          toast.error(tr("studio_toast_ref_limit", { n: MAX_REFS }))
+          toast.error(tr("studio_toast_ref_limit", { n: curMaxRefs }))
           warnedLimit = true
         }
         return
       }
-      if (totalBytes + file.size > MAX_REF_TOTAL_BYTES) {
+      if (totalBytes + file.size > curMaxRefTotalBytes) {
         if (!warnedTotal) {
-          toast.error(tr("studio_toast_ref_total"))
+          toast.error(tr(isFlow ? "studio_toast_flow_ref_total" : "studio_toast_ref_total"))
           warnedTotal = true
         }
         return
@@ -558,7 +628,7 @@ export function PlaygroundTab({
           const dataUrl = reader.result
           setRefs((prev) => {
             const curBytes = prev.reduce((sum, item) => sum + item.bytes, 0)
-            if (prev.length >= MAX_REFS || curBytes + file.size > MAX_REF_TOTAL_BYTES) return prev
+            if (prev.length >= curMaxRefs || curBytes + file.size > curMaxRefTotalBytes) return prev
             return [
               ...prev,
               {
@@ -584,11 +654,15 @@ export function PlaygroundTab({
       toast.error(tr("studio_url_invalid"))
       return
     }
-    if (refs.length >= MAX_REFS) {
-      toast.error(tr("studio_toast_ref_limit", { n: MAX_REFS }))
+    if (refs.length >= curMaxRefs) {
+      toast.error(tr("studio_toast_ref_limit", { n: curMaxRefs }))
       return
     }
     const guessed = detectRefKindFromMimeOrName("", clean) || urlKind
+    if (isFlow && guessed !== "image" && guessed !== "video") {
+      toast.error(tr("studio_toast_flow_image_only"))
+      return
+    }
     const label = clean.split("/").pop()?.split("?", 1)[0] || clean
     setRefs((prev) => [
       ...prev,
@@ -824,6 +898,7 @@ export function PlaygroundTab({
                 url: resolvedUrl,
                 bytes,
                 elapsedSec,
+                profile: finalRes.profile ?? imgItem?.profile,
                 raw: summarizedRaw,
               }
             : j
@@ -897,15 +972,15 @@ export function PlaygroundTab({
     const runMode = mode
     const imagesPayload = refs.filter((r) => r.kind === "image").map((r) => ({ url: r.url }))
     const videosPayload = refs.filter((r) => r.kind === "video").map((r) => ({ url: r.url }))
-    const audiosPayload = refs.filter((r) => r.kind === "audio").map((r) => ({ url: r.url }))
-    const filesPayload = refs.filter((r) => r.kind === "document").map((r) => ({ url: r.url }))
+    const audiosPayload = isFlow ? [] : refs.filter((r) => r.kind === "audio").map((r) => ({ url: r.url }))
+    const filesPayload = isFlow ? [] : refs.filter((r) => r.kind === "document").map((r) => ({ url: r.url }))
 
     const maxTimeout = runMode === "video" ? 1800 : 600
     const parsedTimeout = timeoutSec.trim()
       ? Math.max(10, Math.min(maxTimeout, Math.round(Number(timeoutSec))))
       : null
-    const cleanExtra = extraText.trim()
-    const parsedDur = Math.max(4, Math.min(30, Math.round(Number(duration) || 5)))
+    const cleanExtra = isFlow ? "" : extraText.trim()
+    const parsedDur = Math.max(minDur, Math.min(maxDur, Math.round(Number(curDuration) || 5)))
     const now = Date.now()
 
     const newJobs: StudioJob[] = promptItems.map((itemPrompt) => {
@@ -914,21 +989,24 @@ export function PlaygroundTab({
       let requestBody: Record<string, unknown>
       if (runMode === "image") {
         requestBody = {
-          model: imageModel,
+          model: isFlow ? "flow-image" : imageModel,
           prompt: itemPrompt,
           size: ratio,
           response_format: responseFormat,
         }
+        if (outputFormat !== "auto") requestBody.output_format = outputFormat
+        if (imageBg !== "auto") requestBody.background = imageBg
       } else {
         requestBody = {
-          model: videoModel,
+          model: isFlow ? "flow-video" : videoModel,
           prompt: itemPrompt,
           duration: parsedDur,
-          size: ratio,
+          size: curRatio,
         }
-        if (videoMode !== "auto" && videosPayload.length > 0) requestBody.video_mode = videoMode
-        if (resolution !== "auto") requestBody.resolution = resolution
+        if (!isFlow && videoMode !== "auto" && videosPayload.length > 0) requestBody.video_mode = videoMode
+        if (curResolution !== "auto") requestBody.resolution = curResolution
       }
+      if (isFlow && flowProfile !== "auto") requestBody.profile = flowProfile
       if (imagesPayload.length) requestBody.images = imagesPayload
       if (videosPayload.length) requestBody.videos = videosPayload
       if (audiosPayload.length) requestBody.audios = audiosPayload
@@ -1034,6 +1112,7 @@ export function PlaygroundTab({
         url: selectedJob.url,
         elapsedSec: selectedJob.elapsedSec,
         bytes: selectedJob.bytes,
+        profile: selectedJob.profile,
         request: selectedJob.request,
         raw: selectedJob.raw,
         prompt: selectedJob.prompt,
@@ -1062,9 +1141,9 @@ export function PlaygroundTab({
     )
   }, [rawOpen, stage])
 
-  const ratios = mode === "video" ? VIDEO_RATIOS : IMAGE_RATIOS
+  const ratios = isFlowVideo ? FLOW_RATIOS : mode === "video" ? VIDEO_RATIOS : IMAGE_RATIOS
   const recentItems = media.slice(0, 8)
-  const durationNum = Math.max(4, Math.min(30, Math.round(Number(duration) || 5)))
+  const durationNum = Math.max(minDur, Math.min(maxDur, Math.round(Number(curDuration) || 5)))
   const maxTimeoutSec = mode === "video" ? 1800 : 600
   const activeAccountId = !previewStage ? selectedJob?.accountId : undefined
   const activeAccountLabel = activeAccountId ? accountLabels.get(activeAccountId) || activeAccountId : ""
@@ -1110,6 +1189,19 @@ export function PlaygroundTab({
                   <TabsTrigger value="image" className="gap-1.5" data-testid="studio-mode-image">
                     <ImageIcon className="size-3.5" />
                     <span>{tr("play_image")}</span>
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
+
+              <Tabs value={engine} onValueChange={(v) => pickEngine(v as Engine)} className="w-full">
+                <TabsList className="grid h-9 w-full grid-cols-2">
+                  <TabsTrigger value="muse" className="gap-1.5" data-testid="studio-engine-muse">
+                    <Sparkles className="size-3.5" />
+                    <span>Muse</span>
+                  </TabsTrigger>
+                  <TabsTrigger value="flow" className="gap-1.5" data-testid="studio-engine-flow">
+                    <Wand2 className="size-3.5" />
+                    <span>Google Flow</span>
                   </TabsTrigger>
                 </TabsList>
               </Tabs>
@@ -1166,12 +1258,12 @@ export function PlaygroundTab({
                 <Label>{tr("label_ratio")}</Label>
                 <div className={cn("grid gap-1.5", mode === "video" ? "grid-cols-3" : "grid-cols-5")}>
                   {ratios.map((item) => {
-                    const active = ratio === item.val
+                    const active = curRatio === item.val
                     return (
                       <button
                         key={item.val}
                         type="button"
-                        onClick={() => setRatio(item.val)}
+                        onClick={() => pickRatio(item.val)}
                         className={cn(
                           "flex flex-col items-center justify-center gap-1 rounded-lg border px-2 py-2 text-[11px] transition-colors cursor-pointer",
                           active
@@ -1193,17 +1285,17 @@ export function PlaygroundTab({
                     <div className="flex items-center justify-between">
                       <Label htmlFor="studio-dur">{tr("label_duration")}</Label>
                       <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                        {tr("studio_dur_range", { s: durationNum })}
+                        {isFlowVideo ? `${durationNum}s (3-10s)` : tr("studio_dur_range", { s: durationNum })}
                       </span>
                     </div>
                     <div className="grid grid-cols-[repeat(4,minmax(0,1fr))_72px] gap-1.5">
-                      {DURATION_PRESETS.map((sec) => {
+                      {(isFlowVideo ? FLOW_DURATION_PRESETS : DURATION_PRESETS).map((sec) => {
                         const active = durationNum === sec
                         return (
                           <button
                             key={sec}
                             type="button"
-                            onClick={() => setDuration(String(sec))}
+                            onClick={() => pickDuration(String(sec))}
                             className={cn(
                               "h-8 rounded-lg border font-mono text-xs tabular-nums transition-colors cursor-pointer",
                               active
@@ -1218,47 +1310,164 @@ export function PlaygroundTab({
                       <Input
                         id="studio-dur"
                         type="number"
-                        min={4}
-                        max={30}
-                        value={duration}
-                        onChange={(e) => setDuration(e.target.value)}
-                        onBlur={() => setDuration(String(durationNum))}
+                        min={minDur}
+                        max={maxDur}
+                        value={curDuration}
+                        onChange={(e) => pickDuration(e.target.value)}
+                        onBlur={() => pickDuration(String(durationNum))}
                         className="h-8 px-2 text-center font-mono text-xs tabular-nums"
                       />
                     </div>
                   </div>
 
-                  <div className="space-y-1.5">
-                    <Label>{tr("label_video_mode")}</Label>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {(
-                        [
-                          { val: "auto" as const, label: tr("studio_mode_auto") },
-                          { val: "edit" as const, label: tr("studio_mode_edit") },
-                          { val: "extend" as const, label: tr("studio_mode_extend") },
-                        ]
-                      ).map((m) => (
-                        <button
-                          key={m.val}
-                          type="button"
-                          data-testid={`studio-vmode-${m.val}`}
-                          onClick={() => setVideoMode(m.val)}
-                          className={cn(
-                            "h-8 rounded-lg border text-xs transition-colors cursor-pointer",
-                            videoMode === m.val
-                              ? "border-foreground/70 bg-accent text-foreground font-medium"
-                              : "border-border text-muted-foreground hover:bg-accent/50 hover:text-foreground"
-                          )}
-                        >
-                          {m.label}
-                        </button>
-                      ))}
+                  {!isFlow && (
+                    <div className="space-y-1.5">
+                      <Label>{tr("label_video_mode")}</Label>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { val: "auto" as const, label: tr("studio_mode_auto") },
+                            { val: "edit" as const, label: tr("studio_mode_edit") },
+                            { val: "extend" as const, label: tr("studio_mode_extend") },
+                          ]
+                        ).map((m) => (
+                          <button
+                            key={m.val}
+                            type="button"
+                            data-testid={`studio-vmode-${m.val}`}
+                            onClick={() => setVideoMode(m.val)}
+                            className={cn(
+                              "h-8 rounded-lg border text-xs transition-colors cursor-pointer",
+                              videoMode === m.val
+                                ? "border-foreground/70 bg-accent text-foreground font-medium"
+                                : "border-border text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+                            )}
+                          >
+                            {m.label}
+                          </button>
+                        ))}
+                      </div>
+                      {videoMode !== "auto" && !hasRefVideo && (
+                        <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                          {tr("studio_mode_need_video")}
+                        </p>
+                      )}
                     </div>
-                    {videoMode !== "auto" && !hasRefVideo && (
-                      <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                        {tr("studio_mode_need_video")}
-                      </p>
-                    )}
+                  )}
+                </div>
+              )}
+
+              {isFlow && (
+                <div className={cn("grid gap-2", isFlowVideo && "grid-cols-2")} data-testid="studio-flow-options">
+                  {isFlowVideo && (
+                    <div className="space-y-1.5">
+                      <Label>{tr("studio_label_resolution")}</Label>
+                      <Select value={curResolution} onValueChange={pickResolution}>
+                        <SelectTrigger size="sm" className="h-8 w-full text-xs font-mono bg-background">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {FLOW_RESOLUTIONS.map((r) => (
+                            <SelectItem key={r} value={r} className="font-mono text-xs">
+                              {r}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
+                  <div className="space-y-1.5">
+                    <Label>{tr("studio_label_profile")}</Label>
+                    <Select
+                      value={flowProfile}
+                      onValueChange={setFlowProfile}
+                      onOpenChange={(open) => open && loadFlowProfiles()}
+                    >
+                      <SelectTrigger size="sm" className="h-8 w-full text-xs font-mono bg-background">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {["auto", ...flowProfiles].map((p) => (
+                          <SelectItem key={p} value={p} className="font-mono text-xs">
+                            {p === "auto" ? tr("studio_mode_auto") : p}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  {isFlowVideo && (
+                    <p className="col-span-full text-[11px] font-mono text-muted-foreground">
+                      {tr("studio_flow_video_cost", {
+                        cost: durationNum * (curResolution === "360p" ? 1 : 3),
+                        rate: curResolution === "360p" ? 1 : 3,
+                        res: curResolution,
+                      })}
+                    </p>
+                  )}
+                  {flowError && (
+                    <p className="col-span-full text-[11px] text-destructive">
+                      {tr("flow_accounts_unavailable")}: {flowError}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {mode === "image" && (
+                <div className="grid grid-cols-2 gap-2" data-testid="studio-image-options">
+                  <div className="space-y-1.5">
+                    <Label>{tr("studio_label_output_format")}</Label>
+                    <Select
+                      value={outputFormat}
+                      onValueChange={(v) => {
+                        const next = v as OutputFormat
+                        setOutputFormat(next)
+                        if (next === "jpeg" && imageBg === "transparent") setImageBg("auto")
+                      }}
+                    >
+                      <SelectTrigger size="sm" className="h-8 w-full text-xs font-mono bg-background">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="auto" className="text-xs">
+                          {tr("studio_bg_auto")}
+                        </SelectItem>
+                        <SelectItem value="png" className="font-mono text-xs">
+                          PNG
+                        </SelectItem>
+                        <SelectItem value="webp" className="font-mono text-xs">
+                          WebP
+                        </SelectItem>
+                        <SelectItem value="jpeg" className="font-mono text-xs" disabled={imageBg === "transparent"}>
+                          JPEG
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>{tr("studio_label_background")}</Label>
+                    <Select
+                      value={imageBg}
+                      onValueChange={(v) => {
+                        const next = v as ImageBackground
+                        setImageBg(next)
+                        if (next === "transparent" && outputFormat === "jpeg") setOutputFormat("png")
+                      }}
+                    >
+                      <SelectTrigger size="sm" className="h-8 w-full text-xs bg-background">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="auto" className="text-xs">
+                          {tr("studio_bg_auto")}
+                        </SelectItem>
+                        <SelectItem value="transparent" className="text-xs">
+                          {tr("studio_bg_transparent")}
+                        </SelectItem>
+                        <SelectItem value="opaque" className="text-xs">
+                          {tr("studio_bg_opaque")}
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
                   </div>
                 </div>
               )}
@@ -1270,7 +1479,7 @@ export function PlaygroundTab({
                     <Label>{tr("label_refs")}</Label>
                     {refs.length > 0 && (
                       <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                        {`${refs.length}/${MAX_REFS}`}
+                        {`${refs.length}/${curMaxRefs}`}
                       </span>
                     )}
                   </div>
@@ -1306,8 +1515,8 @@ export function PlaygroundTab({
                       <SelectContent>
                         <SelectItem value="image">{tr("studio_ref_kind_image")}</SelectItem>
                         <SelectItem value="video">{tr("studio_ref_kind_video")}</SelectItem>
-                        <SelectItem value="audio">{tr("studio_ref_kind_audio")}</SelectItem>
-                        <SelectItem value="document">{tr("studio_ref_kind_doc")}</SelectItem>
+                        {!isFlow && <SelectItem value="audio">{tr("studio_ref_kind_audio")}</SelectItem>}
+                        {!isFlow && <SelectItem value="document">{tr("studio_ref_kind_doc")}</SelectItem>}
                       </SelectContent>
                     </Select>
                     <Input
@@ -1319,7 +1528,7 @@ export function PlaygroundTab({
                           handleAddRemoteUrl()
                         }
                       }}
-                      placeholder={tr("studio_url_placeholder")}
+                      placeholder={tr(isFlow ? "studio_url_placeholder_flow" : "studio_url_placeholder")}
                       className="h-8 text-xs font-mono"
                       data-testid="studio-url-input"
                     />
@@ -1358,7 +1567,7 @@ export function PlaygroundTab({
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept={REF_ACCEPT}
+                    accept={isFlow ? FLOW_REF_ACCEPT : REF_ACCEPT}
                     multiple
                     className="hidden"
                     data-testid="studio-ref-file-input"
@@ -1373,7 +1582,7 @@ export function PlaygroundTab({
                   <div className="min-w-0">
                     <div className="text-xs font-medium leading-tight">{tr("studio_drop_title")}</div>
                     <div className="text-[11px] text-muted-foreground leading-snug">
-                      {tr("studio_drop_sub", { n: MAX_REFS })}
+                      {tr(isFlow ? "studio_drop_sub_flow" : "studio_drop_sub", { n: curMaxRefs })}
                     </div>
                   </div>
                 </div>
@@ -1685,7 +1894,7 @@ export function PlaygroundTab({
               </Badge>
               {stage?.ok && stage.elapsedSec && (
                 <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                  {`${stage.elapsedSec}s${stage.bytes ? `, ${fmtBytes(stage.bytes)}` : ""}`}
+                  {`${stage.elapsedSec}s${stage.bytes ? `, ${fmtBytes(stage.bytes)}` : ""}${stage.profile ? `, ${stage.profile}` : ""}`}
                 </span>
               )}
               {activeAccountLabel && (

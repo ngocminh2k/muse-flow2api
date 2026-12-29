@@ -2844,6 +2844,12 @@ class Store:
         with _LOCK:
             return list(self.tasks.values())
 
+    def mark_processing(self, tid: str) -> None:
+        """queued -> processing only: never reopens a finished task."""
+        with _LOCK:
+            if (self.tasks.get(tid) or {}).get("status") == "queued":
+                self.update_task(tid, status="processing", started_at=time.time())
+
     def get_task(self, tid: str) -> dict | None:
         with _LOCK:
             return self.tasks.get(tid)
@@ -2874,6 +2880,7 @@ class Store:
         q: str = "",
         status: str = "",
         kind: str = "",
+        source: str = "",
         from_ts: float | None = None,
         to_ts: float | None = None,
         sort_desc: bool = True,
@@ -2885,6 +2892,8 @@ class Store:
         status_norm = "" if st_raw in ("", "all") else self._norm_task_status(st_raw)
         kind_raw = (kind or "").strip().lower()
         kind_norm = "" if kind_raw in ("", "all") else kind_raw
+        source_raw = (source or "").strip().lower()
+        source_norm = "" if source_raw in ("", "all") else source_raw
 
         # Snapshot pointers under lock so filtering and sorting never block task writes.
         with _LOCK:
@@ -2912,6 +2921,10 @@ class Store:
                 continue
             if kind_norm and str(t.get("kind") or "").lower() != kind_norm:
                 continue
+            if source_norm:
+                t_src = t.get("source") or ("flow" if t.get("profile") or str(t.get("model") or "").startswith("flow-") else "muse")
+                if str(t_src).lower() != source_norm:
+                    continue
             created_at = t.get("created_at") or 0
             if from_ts is not None and created_at < from_ts:
                 continue

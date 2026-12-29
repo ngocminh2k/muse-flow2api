@@ -6,14 +6,16 @@ services:
     init: true
     restart: always
     ports:
-      # Mặc định chỉ nghe trên 127.0.0.1 để bảo mật trên VPS (đứng sau Nginx/Caddy).
-      # Đổi thành "18610:18610" nếu muốn truy cập trực tiếp từ mạng ngoài / LAN.
-      - "127.0.0.1:18610:18610"
+      # Mặc định chỉ nghe trên 127.0.0.1 để bảo mật trên VPS; đặt MUSE2API_BIND_IP=0.0.0.0 trong .env để mở truy cập qua LAN.
+      - "${MUSE2API_BIND_IP:-127.0.0.1}:18610:18610"
       # Cổng local cho WireGuard proxy pool tích hợp (wiremux)
       - "127.0.0.1:18801-18820:18801-18820"
     environment:
       # Khóa xác thực trang quản trị & API (đọc từ .env hoặc môi trường host, để trống sẽ tự sinh)
       - MUSE2API_KEY=${MUSE2API_KEY:-}
+      # Token shared with tools/flow_bridge.py on the host (models flow-image, flow-video)
+      - FLOW_BRIDGE_TOKEN=${FLOW_BRIDGE_TOKEN:-}
+      - FLOW_BRIDGE_URL=${FLOW_BRIDGE_URL:-http://host.docker.internal:18701/generate}
       # URL gốc công khai của dịch vụ, ví dụ https://your-domain.com (để trống trang quản trị tự nhận diện)
       - MUSE2API_PUBLIC_BASE=${MUSE2API_PUBLIC_BASE:-}
       # Giới hạn thời gian xử lý (giây)
