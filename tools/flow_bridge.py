@@ -92,9 +92,8 @@ CANNOT = re.compile(r"\bcan't\b|\bcannot\b|\bunable\b|không thể")
 # Which media on the page is the result. Passed to page.evaluate, so it is self-contained;
 # tests/test_flow_page.py runs it against HTML fixtures.
 PAGE_JS = r"""
-const inWorkspace = () => location.pathname.includes("/project/") || location.pathname.includes("/video/");
 const flowScan = ({ files, approved, before, want, loose, scroll }) => {
-  if (!inWorkspace()) return null;
+  if (!location.pathname.includes("/project/") && !location.pathname.includes("/video/")) return null;
   // Tile and ingredient chip share the asset; only the size suffix after the last "=" differs.
   const asset = (url) => (url || "").replace(/=[^=]*$/, "");
   const isAsb = (url) => !!url && url.startsWith("https://flow.google.com/asb/");
@@ -331,7 +330,7 @@ async function runOne(job) {
     await page.click('loc=css:button[aria-label="Start generation"], button[aria-label="Bắt đầu tạo"]');
     const tail = async () => " | page: " + await page.evaluate(() => document.body.innerText.slice(-300));
     const probe = () => page.evaluate(({ path, a2uiCount, tail: prevTail }) => {
-      if (!inWorkspace()) return null;
+      if (!location.pathname.includes("/project/") && !location.pathname.includes("/video/")) return null;
       const norm = (s) => (s || "").normalize("NFC").replace(/\u2019/g, "'").trim();
       const labels = [...document.querySelectorAll("button[aria-label]")]
         .map((b) => b.getAttribute("aria-label").normalize("NFC"));
@@ -1921,7 +1920,7 @@ def selftest() -> None:
     # Verify 9:16 portrait fix is present in WORKER_SCRIPT
     assert "Math.max(i.naturalWidth, i.naturalHeight) > 300" in WORKER_SCRIPT
     assert "flow-static-video-chip video.chip-video" in WORKER_SCRIPT
-    assert "resultVideoSrc" in WORKER_SCRIPT and "inWorkspace" in WORKER_SCRIPT
+    assert "resultVideoSrc" in WORKER_SCRIPT and 'includes("/video/")' in WORKER_SCRIPT
     assert "nzlxg" in WORKER_SCRIPT
     assert video_credit_cost(5, "360p") == 5
     assert video_credit_cost(10, "360p") == 10
