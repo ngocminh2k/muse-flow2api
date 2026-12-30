@@ -109,6 +109,13 @@ with sync_playwright() as p:
         # Playing: no click target, a click would pause it.
         assert got["player"] == ASB + "play-result=m18" and got["at"] is None, (name, got)
 
+    # New Flow opens the result in a video editor: plain <video> outside flow-video-tile.
+    editor = f'<div class="video-editor"><video src="{ASB}edit-result=m18"></video></div>'
+    got = scan(layout_b("", [editor]), files=0, approved=False)
+    assert got["player"] == ASB + "edit-result=m18" and got["thumbnail"], got
+    got = scan(layout_b("", [editor]), files=0, before=[ASB + "edit-result=m18"])
+    assert got["player"] is None and not got["thumbnail"], got
+
     # Which chat chips are identified: a loaded image or a video source; a video chip with no media at all.
     def row(kind, media):
         return (f"<flow-chat-ingredient-row><flow-{kind}-ingredient-chip>{media}"

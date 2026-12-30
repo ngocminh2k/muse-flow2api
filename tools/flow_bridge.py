@@ -92,8 +92,9 @@ CANNOT = re.compile(r"\bcan't\b|\bcannot\b|\bunable\b|không thể")
 # Which media on the page is the result. Passed to page.evaluate, so it is self-contained;
 # tests/test_flow_page.py runs it against HTML fixtures.
 PAGE_JS = r"""
+const inWorkspace = () => location.pathname.includes("/project/") || location.pathname.includes("/video/");
 const flowScan = ({ files, approved, before, want, loose, scroll }) => {
-  if (!location.pathname.includes("/project/")) return null;
+  if (!inWorkspace()) return null;
   // Tile and ingredient chip share the asset; only the size suffix after the last "=" differs.
   const asset = (url) => (url || "").replace(/=[^=]*$/, "");
   const isAsb = (url) => !!url && url.startsWith("https://flow.google.com/asb/");
@@ -123,24 +124,41 @@ const flowScan = ({ files, approved, before, want, loose, scroll }) => {
   // With reference files nothing is generated before the approval: every tile until then is a source.
   const tiles = files && !approved ? [] : all.filter((t) => !tileUrls(t).some((u) => ignored.has(asset(u))));
   const last = (list) => list.filter((t) => t.closest("flow-a2ui-message-renderer")).at(-1) || list.at(-1);
-  const playerOf = (t) => t.querySelector("video")?.currentSrc;
+  const playerOf = (t) => {
+    const v = t.querySelector("video");
+    return v ? (v.currentSrc || v.src || null) : null;
+  };
   const playing = last(tiles.filter((t) => isAsb(playerOf(t))));
-  const tile = last(tiles.filter((t) => t.querySelector("img.thumbnail")));
+  const tile = last(tiles.filter((t) => t.querySelector("img.thumbnail, video")));
+  // New Flow opens the result in a video editor: a <video> outside flow-video-tile.
+  const inChipOrSide = (el) => !!el.closest(
+    "flow-static-video-chip, flow-video-ingredient-chip, flow-chat-ingredient-row, flow-agent-session-thumbnail");
+  const vidUrls = (v) => [v.src, v.currentSrc, v.poster,
+    ...[...v.querySelectorAll("source")].map((s) => s.src)].filter(Boolean);
+  const newVideos = files && !approved ? [] : [...document.querySelectorAll("video")]
+    .filter((v) => !inChipOrSide(v) && vidUrls(v).some((u) => !ignored.has(asset(u))));
+  const resultVideo = last(newVideos);
+  const resultVideoSrc = resultVideo
+    ? (resultVideo.currentSrc || resultVideo.src ||
+       [...resultVideo.querySelectorAll("source")].map((s) => s.src).find(Boolean) || null)
+    : null;
+  const player = playing ? playerOf(playing) : resultVideoSrc;
   let at = null;
-  if (scroll && tile && !playing) {
-    tile.scrollIntoView({ block: "center" });
-    const r = tile.getBoundingClientRect();
+  const clickable = tile || resultVideo;
+  if (scroll && clickable && !player) {
+    clickable.scrollIntoView({ block: "center" });
+    const r = clickable.getBoundingClientRect();
     at = { x: r.x + r.width / 2, y: r.y + r.height / 2 };
   }
   return {
     at,
     chips: attached,
     image: image ? image.src : null,
-    player: playing ? playerOf(playing) : null,
+    player,
     tiles: tiles.length,
     tileUrls: all.flatMap(tileUrls),
     tileText: tiles.map((t) => t.innerText).join(" ").normalize("NFC"),
-    thumbnail: !!tile,
+    thumbnail: !!tile || !!resultVideo,
   };
 };
 """
@@ -161,7 +179,8 @@ const FAILED = /generation failed|failed to generate|(couldn't|could not|unable 
 
 async function ensureComposer(forceHome) {
   const curUrl = await page.url().catch(() => "");
-  if (forceHome || !curUrl.startsWith("https://flow.google.com") || curUrl.includes("/project/")) {
+  if (forceHome || !curUrl.startsWith("https://flow.google.com") ||
+      /^https:\/\/flow\.google\.com\/(project|video)\//.test(curUrl)) {
     await page.goto("https://flow.google.com");
     try {
       await page.waitForSelector(skip, { timeout: 3000 });
@@ -312,7 +331,7 @@ async function runOne(job) {
     await page.click('loc=css:button[aria-label="Start generation"], button[aria-label="Bắt đầu tạo"]');
     const tail = async () => " | page: " + await page.evaluate(() => document.body.innerText.slice(-300));
     const probe = () => page.evaluate(({ path, a2uiCount, tail: prevTail }) => {
-      if (!location.pathname.includes("/project/")) return null;
+      if (!inWorkspace()) return null;
       const norm = (s) => (s || "").normalize("NFC").replace(/\u2019/g, "'").trim();
       const labels = [...document.querySelectorAll("button[aria-label]")]
         .map((b) => b.getAttribute("aria-label").normalize("NFC"));
@@ -426,13 +445,30 @@ async function runOne(job) {
     };
     const src = await waitForMedia();
     if (KIND === "video") {
-      const p2 = await task.newPage();
-      try {
-        await p2.goto(src, { timeout: 30000 });
-        const res = await p2.fetch(await p2.url(), { saveAs: OUT, timeout: 120000 });
-        if (!res.ok) throw new Error("Video download failed: HTTP " + res.status);
-      } finally {
-        await p2.close().catch(() => {});
+      if (/^https?:/i.test(src)) {
+        const p2 = await task.newPage();
+        try {
+          await p2.goto(src, { timeout: 30000 });
+          const res = await p2.fetch(await p2.url(), { saveAs: OUT, timeout: 120000 });
+          if (!res.ok) throw new Error("Video download failed: HTTP " + res.status);
+        } finally {
+          await p2.close().catch(() => {});
+        }
+      } else {
+        // blob:/data: URL from the new video editor: fetch inside the Flow page.
+        const dataUrl = await page.evaluate(async (url) => {
+          if (url.startsWith("data:")) return url;
+          const res = await fetch(url, { credentials: "include" });
+          if (!res.ok) throw new Error("Video download failed: HTTP " + res.status);
+          const blob = await res.blob();
+          return await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(reader.error);
+            reader.readAsDataURL(blob);
+          });
+        }, src);
+        await fs.writeFile(OUT, Buffer.from(dataUrl.split(",", 2)[1] || "", "base64"));
       }
       const creditInfo = await fetchCredits();
       return { mime: "video/mp4", credits, creditInfo };
@@ -1885,6 +1921,7 @@ def selftest() -> None:
     # Verify 9:16 portrait fix is present in WORKER_SCRIPT
     assert "Math.max(i.naturalWidth, i.naturalHeight) > 300" in WORKER_SCRIPT
     assert "flow-static-video-chip video.chip-video" in WORKER_SCRIPT
+    assert "resultVideoSrc" in WORKER_SCRIPT and "inWorkspace" in WORKER_SCRIPT
     assert "nzlxg" in WORKER_SCRIPT
     assert video_credit_cost(5, "360p") == 5
     assert video_credit_cost(10, "360p") == 10
