@@ -327,7 +327,21 @@ async function runOne(job) {
       };
     });
     const before = beforeState.media;
-    await page.click('loc=css:button[aria-label="Start generation"], button[aria-label="Bắt đầu tạo"]');
+    const startBtn = 'loc=css:button[aria-label="Start generation"], button[aria-label="Bắt đầu tạo"]';
+    try {
+      await page.click(startBtn);
+    } catch (clickErr) {
+      // A dialog/backdrop can intercept pointer events; DOM click still fires Angular's handler.
+      const clicked = await page.evaluate(() => {
+        const norm = (s) => (s || "").normalize("NFC").trim();
+        const b = [...document.querySelectorAll("button[aria-label]")].find((el) =>
+          /^(Start generation|Bắt đầu tạo)$/.test(norm(el.getAttribute("aria-label"))));
+        if (!b || b.disabled || b.getAttribute("aria-disabled") === "true") return false;
+        b.click();
+        return true;
+      }).catch(() => false);
+      if (!clicked) throw clickErr;
+    }
     const tail = async () => " | page: " + await page.evaluate(() => document.body.innerText.slice(-300));
     const probe = () => page.evaluate(({ path, a2uiCount, tail: prevTail }) => {
       if (!location.pathname.includes("/project/") && !location.pathname.includes("/video/")) return null;
