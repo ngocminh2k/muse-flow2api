@@ -23,12 +23,12 @@ STUB = r"""
 const ASB = "https://flow.google.com/asb/";
 const { readFileSync, writeFileSync } = await import("node:fs");
 const scenario = () => JSON.parse(readFileSync(SCENARIO, "utf8"));
-let started = false, approved = false, url = "about:blank", scans = 0;
+let started = false, approved = false, retried = false, url = "about:blank", scans = 0;
 const note = (what) => console.log("EVENT " + what);
 const profiles = async () => [{ id: "1", name: "p", isDefault: false }];
 const fakePage = {
   url: async () => url,
-  goto: async (u) => { url = u; started = approved = false; scans = 0; },
+  goto: async (u) => { url = u; started = approved = retried = false; scans = 0; },
   waitForSelector: async (s) => { if (s.includes("Skip")) throw new Error("none"); },
   waitForFileChooser: async () => ({ setFiles: async () => note("upload") }),
   click: async (s) => {
@@ -53,6 +53,11 @@ const fakePage = {
     const src = String(fn);
     if (fn === flowScan) {
       if (scenario().stuckHome) return null;
+      if (scenario().tryAgain) {
+        const done = scenario().tryAgain === "recover" && retried;
+        return { chips: 0, at: null, image: done ? ASB + "retried=s1600-rw" : null,
+          player: null, tiles: 0, tileUrls: [], tileText: "", thumbnail: false };
+      }
       const known = arg.before.includes(ASB + "source=s1");
       if (approved) note("scan known=" + known);
       const { late } = scenario();
@@ -72,13 +77,23 @@ const fakePage = {
         return { idle: false, hasStop: false, reply: msg, limitHint: false, noCreditsHint: true,
           maxOfferedCredits: 5, vi: false, question: null };
       }
+      if (scenario().tryAgain) {
+        if (scenario().tryAgain === "recover" && retried) {
+          return { idle: true, hasStop: false, reply: "", limitHint: false, noCreditsHint: false,
+            errorHint: false, hasRetryButton: false, vi: false, question: null };
+        }
+        return { idle: false, hasStop: false, reply: "Something went wrong. Please try again.",
+          limitHint: false, noCreditsHint: false, errorHint: true, hasRetryButton: true, vi: false, question: null };
+      }
       return { idle: false, hasStop: true, reply: "", limitHint: false, vi: false,
         question: approved ? null : `1 video, ${scenario().price} credits. Approve Reject` };
     }
     if (src.includes("a2uiCount")) { note("snapshot"); return { path: "/", a2uiCount: 0, media: [], tail: "" }; }
     if (src.includes("startBtn")) return "url=/ start=enabled dialog=yes page: home";
     if (src.includes("start=")) return "url=/ start=enabled dialog=yes page: home";
+    if (src.includes("try again")) { retried = true; note("try-again"); return true; }
     if (src.includes("Start generation")) { note("dom-click"); return true; }
+    if (src.includes("credentials")) return "data:image/png;base64,aGVsbG8=";
     return src.includes("mat-dialog-container") ? false : true;
   },
 };
@@ -211,6 +226,53 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         assert st_next == 402 and "requires 6" in body_next["error"], (st_next, body_next)
     finally:
         worker_c.close()
+
+    # Flow shows "Something went wrong. Please try again." + Try again button (start=disabled, no Stop).
+    # Image: click Try again ONCE and succeed when Flow recovers.
+    worker_r = flow_bridge.SpaceWorker("p")
+    log_r = Path(worker_r.workdir, "worker.log")
+    try:
+        scenario.write_text(json.dumps({"start": 50, "asked": 50, "price": 6, "late": 0, "tryAgain": "recover"}),
+                            encoding="utf-8")
+        seen = log_r.stat().st_size
+        status, body, code, keep = worker_r.run_job("cat", "16:9", 35, "image", None, None)
+        events = [line[6:].strip() for line in log_r.read_text(encoding="utf-8")[seen:].splitlines()
+                  if line.startswith("EVENT ")]
+        assert (status, code, keep) == (200, "ok", True), (status, body, code, keep, events)
+        assert events.count("try-again") == 1, events
+    finally:
+        worker_r.close()
+
+    # Image: if Flow keeps failing after 1 Try again, fail fast with 502 failed (never hang until 504).
+    worker_f = flow_bridge.SpaceWorker("p")
+    log_f = Path(worker_f.workdir, "worker.log")
+    try:
+        scenario.write_text(json.dumps({"start": 50, "asked": 50, "price": 6, "late": 0, "tryAgain": "fail"}),
+                            encoding="utf-8")
+        seen = log_f.stat().st_size
+        status, body, code, keep = worker_f.run_job("cat", "16:9", 35, "image", None, None)
+        events = [line[6:].strip() for line in log_f.read_text(encoding="utf-8")[seen:].splitlines()
+                  if line.startswith("EVENT ")]
+        assert (status, code, keep) == (502, "failed", False), (status, body, code, keep, events)
+        assert events.count("try-again") == 1, events
+        assert "Something went wrong" in body["error"], body
+    finally:
+        worker_f.close()
+
+    # Video: fail fast with 502 failed and NEVER auto-click Try again (avoid double charge).
+    worker_v = flow_bridge.SpaceWorker("p")
+    log_v = Path(worker_v.workdir, "worker.log")
+    try:
+        scenario.write_text(json.dumps({"start": 50, "asked": 50, "price": 6, "late": 0, "tryAgain": "fail"}),
+                            encoding="utf-8")
+        seen = log_v.stat().st_size
+        status, body, code, keep = worker_v.run_job("clip", "16:9", 35, "video", 6, "360p")
+        events = [line[6:].strip() for line in log_v.read_text(encoding="utf-8")[seen:].splitlines()
+                  if line.startswith("EVENT ")]
+        assert (status, code, keep) == (502, "failed", False), (status, body, code, keep, events)
+        assert "try-again" not in events, events
+    finally:
+        worker_v.close()
 
     # not_started is eligible for Auto profile failover (nothing generated or charged).
     assert "not_started" in flow_bridge.SWITCH, flow_bridge.SWITCH

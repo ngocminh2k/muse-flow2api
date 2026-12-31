@@ -395,6 +395,11 @@ async function runOne(job) {
             .filter((n) => Number.isFinite(n) && n >= 0)
         : [];
       const maxOfferedCredits = offeredCredits.length ? Math.max(...offeredCredits) : null;
+      const hasRetryButton = [...document.querySelectorAll("button")].some((b) =>
+        !b.disabled && b.getAttribute("aria-disabled") !== "true" &&
+        /^(try again|thử lại)$/i.test(norm(b.innerText)));
+      const errorHint = /(something went wrong|please try again|generation failed|failed to generate|đã xảy ra lỗi|hãy thử lại|không thể tạo|không thành công)/i.test(newText)
+        || (hasRetryButton && /error|lỗi|try again|thử lại/i.test(pageTail));
       const group = [...document.querySelectorAll('[role="radiogroup"], mat-radio-group')]
         .find((g) => /Từ chối|\bReject\b/.test(norm(g.innerText)));
       let el = group;
@@ -403,10 +408,12 @@ async function runOne(job) {
       return {
         idle: labels.some((l) => l === "Start generation" || l === "Bắt đầu tạo") && !hasStop,
         hasStop,
-        reply: a2uiReplies.at(-1) || fallbackReply || ((limitHint || noCreditsHint) ? pageTail : ""),
+        reply: a2uiReplies.at(-1) || fallbackReply || ((limitHint || noCreditsHint || errorHint) ? pageTail : ""),
         limitHint,
         noCreditsHint,
         maxOfferedCredits,
+        errorHint,
+        hasRetryButton,
         question: el ? norm(el.innerText) : null,
         vi: !!group && norm(group.innerText).includes("Từ chối"),
       };
@@ -427,12 +434,24 @@ async function runOne(job) {
       return (await scan())?.player;
     };
     const findImage = async (loose = false) => (await scan({ loose }))?.image;
+    const clickRetry = () => page.evaluate(() => {
+      const norm = (s) => (s || "").normalize("NFC").trim();
+      const btns = [...document.querySelectorAll("button")].filter((b) =>
+        !b.disabled && b.getAttribute("aria-disabled") !== "true" &&
+        /^(try again|thử lại)$/i.test(norm(b.innerText)));
+      const b = btns.at(-1);
+      if (!b) return false;
+      b.click();
+      return true;
+    }).catch(() => false);
     const START_TIMEOUT_MS = typeof job.startTimeoutMs === "number" ? Math.max(1000, job.startTimeoutMs) : 25000;
     const START_RETRY_MS = Math.min(4000, Math.floor(START_TIMEOUT_MS / 2));
     const waitForMedia = async () => {
       const startAttemptAt = Date.now();
       let enteredWorkspace = false;
       let startRetried = false;
+      let tryAgainClicked = false;
+      let tryAgainAt = 0;
       while (Date.now() < deadline) {
         await sleep(2000);
         const chat = await probe();
@@ -497,6 +516,19 @@ async function runOne(job) {
         }
         if (state.limitHint && !state.hasStop && !hasPendingVideo) {
           fail("declined", "Flow model limit reached");
+        }
+        if (state.errorHint && !state.hasStop && (!hasPendingVideo || state.hasRetryButton)) {
+          if (tryAgainClicked && Date.now() - tryAgainAt < 8000) continue;
+          if (KIND === "image" && state.hasRetryButton && !tryAgainClicked) {
+            const retried = await clickRetry();
+            if (retried) {
+              tryAgainClicked = true;
+              tryAgainAt = Date.now();
+              idleSince = null;
+              continue;
+            }
+          }
+          fail("failed", "Flow reported that the generation failed");
         }
         if (!state.idle) { idleSince = null; continue; }
         idleSince ??= Date.now();
