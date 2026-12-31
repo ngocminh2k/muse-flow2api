@@ -77,7 +77,8 @@ _PROFILES_CACHE: tuple[float, list[dict]] | None = None
 SWITCH = ("not_signed_in", "no_access", "no_profile", "no_credits", "needs_consent", "not_started")
 NO_PROFILE = "no Flow profile is selected: tick at least one in the admin UI under Flow accounts"
 NO_CREDITS = re.compile(r"(?:not|n't) (?:have )?enough (?:\w+ )?credits|insufficient (?:\w+ )?credits"
-                        r"|out of (?:\w+ )?credits|không (?:có )?đủ (?:số )?tín dụng|hết tín dụng")
+                        r"|out of (?:\w+ )?credits|choose a lower-cost option|lower-cost option"
+                        r"|không (?:có )?đủ (?:số )?tín dụng|hết tín dụng|tùy chọn (?:chi phí )?thấp hơn")
 RATE_LIMIT = re.compile(r"đạt đến giới hạn|đạt giới hạn|vượt quá giới hạn|giới hạn.{0,40}mô hình"
                         r"|hạn mức|còn 0 lượt|còn 0 ảnh|hết lượt tạo|chuyển sang.{0,40}mô hình khác|chuyển sang.{0,30}nano banana"
                         r"|daily limit|usage limit|rate limit|daily image generation quota|quota for|0 images left"
@@ -386,6 +387,14 @@ async function runOne(job) {
       if (isNewProject || pageTail !== prevTail) newParts.push(fallbackReply, pageTail);
       const newText = newParts.filter(Boolean).join(" ");
       const limitHint = /giới hạn|hạn mức|còn 0 lượt|còn 0 ảnh|hết lượt tạo|chuyển sang.*nano banana|switch to.*nano banana|daily limit|usage limit|reached.*limit|0 images left|daily image generation quota/i.test(newText);
+      const noCreditsText = a2uiReplies.length > a2uiCount ? a2uiReplies.slice(a2uiCount).join(" ") : newText;
+      const noCreditsHint = /choose a lower-cost option|lower-cost option|(?:not|n't) (?:have )?enough (?:\w+ )?credits|insufficient (?:\w+ )?credits|out of (?:\w+ )?credits|không (?:có )?đủ (?:số )?tín dụng|hết tín dụng|tùy chọn (?:chi phí )?thấp hơn/i.test(noCreditsText);
+      const offeredCredits = noCreditsHint
+        ? [...noCreditsText.matchAll(/\((\d+(?:[.,]\d+)?)\s*(?:credits?|tín dụng)\)/gi)]
+            .map((m) => Math.floor(Number(m[1].replace(",", "."))))
+            .filter((n) => Number.isFinite(n) && n >= 0)
+        : [];
+      const maxOfferedCredits = offeredCredits.length ? Math.max(...offeredCredits) : null;
       const group = [...document.querySelectorAll('[role="radiogroup"], mat-radio-group')]
         .find((g) => /Từ chối|\bReject\b/.test(norm(g.innerText)));
       let el = group;
@@ -394,8 +403,10 @@ async function runOne(job) {
       return {
         idle: labels.some((l) => l === "Start generation" || l === "Bắt đầu tạo") && !hasStop,
         hasStop,
-        reply: a2uiReplies.at(-1) || fallbackReply || (limitHint ? pageTail : ""),
+        reply: a2uiReplies.at(-1) || fallbackReply || ((limitHint || noCreditsHint) ? pageTail : ""),
         limitHint,
+        noCreditsHint,
+        maxOfferedCredits,
         question: el ? norm(el.innerText) : null,
         vi: !!group && norm(group.innerText).includes("Từ chối"),
       };
@@ -476,6 +487,14 @@ async function runOne(job) {
         const src = await (KIND === "video" ? findVideo() : findImage(false));
         if (src) return src;
         const hasPendingVideo = KIND === "video" && (approved || state.tiles > 0);
+        if (state.noCreditsHint && !state.hasStop && !hasPendingVideo) {
+          if (typeof state.maxOfferedCredits === "number") {
+            creditInfo = { ...(creditInfo || {}), remaining: state.maxOfferedCredits };
+          }
+          fail("no_credits", typeof state.maxOfferedCredits === "number"
+            ? `Not enough Flow credits (Flow suggests options up to ${state.maxOfferedCredits} credits)`
+            : "Not enough Flow credits");
+        }
         if (state.limitHint && !state.hasStop && !hasPendingVideo) {
           fail("declined", "Flow model limit reached");
         }
@@ -1730,6 +1749,11 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
                           f"(requires {needed} credits, max available: {best_cr})"),
                 "profile": best_name,
             }
+        # Prefer higher known credit balances for video so low-balance profiles are tried last.
+        eligible.sort(key=lambda n: (
+            0 if (cstore.known_remaining(n) is not None) else 1,
+            -(cstore.known_remaining(n) or 0),
+        ))
         remaining = eligible
     scheduler = pool or POOL
     wait_budget = max(timeout, QUEUE_TIMEOUT if queue_timeout is None else queue_timeout)
@@ -2369,6 +2393,12 @@ def selftest() -> None:
     st_img_after, b_img_after = run_job("i", "1:1", 30, "image", None, None, None,
                                         attempt=cr_stub, pool=cr_pool, allowed=["a", "b"], credits_store=cs)
     assert st_img_after == 200 and b_img_after["profile"] == "a", (st_img_after, b_img_after)
+    # New Flow lower-cost suggestion classifies as 402 (insufficient credits) and video prefers higher balance.
+    assert classify("declined", "Choose a lower-cost option below. Use Omni 1.2 Flash at 360p for 5s (5 credits)")[0] == 402
+    seen_cr.clear()
+    st_pref, b_pref = run_job("v", "16:9", 30, "video", 5, "360p", None,
+                              attempt=cr_stub, pool=FlowPool(4, 2, 8), allowed=["b", "c"], credits_store=cs)
+    assert st_pref == 200 and b_pref["profile"] == "c" and seen_cr == [("video", "c")], (st_pref, b_pref, seen_cr)
 
     print("selftest OK")
 

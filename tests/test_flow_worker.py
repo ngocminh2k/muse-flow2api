@@ -67,6 +67,11 @@ const fakePage = {
     }
     if (src.includes("radiogroup")) {
       if (scenario().stuckHome) return null;
+      if (scenario().lowCostReply) {
+        const msg = "Choose a lower-cost option below. Use Omni 1.2 Flash at 360p for 5s (5 credits) Use Omni 1.2 Flash at 360p for 4s (4 credits)";
+        return { idle: false, hasStop: false, reply: msg, limitHint: false, noCreditsHint: true,
+          maxOfferedCredits: 5, vi: false, question: null };
+      }
       return { idle: false, hasStop: true, reply: "", limitHint: false, vi: false,
         question: approved ? null : `1 video, ${scenario().price} credits. Approve Reject` };
     }
@@ -187,6 +192,25 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         assert "key-Escape" in events, events
     finally:
         worker_s.close()
+
+    # Flow replies directly with "Choose a lower-cost option below... (5 credits)" (start=disabled, no radio group).
+    # Must fail fast with 402 no_credits and correct the stale 23-credit cache down to 5!
+    flow_bridge.PROFILE_CREDITS.clear()
+    worker_c = flow_bridge.SpaceWorker("p")
+    try:
+        scenario.write_text(json.dumps({"start": 23, "asked": 23, "price": 6, "late": 0, "lowCostReply": True}),
+                            encoding="utf-8")
+        status, body, code, keep = worker_c.run_job("clip", "16:9", 35, "video", 6, "360p")
+        assert (status, code, keep) == (402, "no_credits", True), (status, body, code, keep)
+        assert flow_bridge.PROFILE_CREDITS.known_remaining("p") == 5, flow_bridge.PROFILE_CREDITS.get("p")
+        # Subsequent 6s 360p job on same profile is rejected immediately without booting a browser.
+        st_next, body_next = flow_bridge.run_job(
+            "clip", "16:9", 30, "video", 6, "360p", "p",
+            attempt=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not call attempt")),
+            pool=flow_bridge.FlowPool(2, 1, 8), credits_store=flow_bridge.PROFILE_CREDITS)
+        assert st_next == 402 and "requires 6" in body_next["error"], (st_next, body_next)
+    finally:
+        worker_c.close()
 
     # not_started is eligible for Auto profile failover (nothing generated or charged).
     assert "not_started" in flow_bridge.SWITCH, flow_bridge.SWITCH
