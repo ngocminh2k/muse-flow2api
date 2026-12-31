@@ -32,15 +32,27 @@ const fakePage = {
   waitForSelector: async (s) => { if (s.includes("Skip")) throw new Error("none"); },
   waitForFileChooser: async () => ({ setFiles: async () => note("upload") }),
   click: async (s) => {
-    if (s.includes("Start generation")) { started = true; note("start"); }
+    if (s.includes("Start generation")) {
+      if (scenario().intercept && !started) {
+        started = "intercepted";
+        note("start-intercepted");
+        throw new Error("<div> intercepts pointer events");
+      }
+      started = true;
+      note("start");
+    }
     if (s.includes("Reject")) note("reject");
     if (s.includes("Approve")) { approved = true; note("approve"); }
   },
-  keyboard: { insertText: async () => {} },
+  keyboard: {
+    insertText: async () => {},
+    press: async (k) => note("key-" + k),
+  },
   mouse: { click: async () => note("tile click") },
   evaluate: async (fn, arg) => {
     const src = String(fn);
     if (fn === flowScan) {
+      if (scenario().stuckHome) return null;
       const known = arg.before.includes(ASB + "source=s1");
       if (approved) note("scan known=" + known);
       const { late } = scenario();
@@ -53,9 +65,15 @@ const fakePage = {
       const remaining = scenario()[started ? "asked" : "start"];
       return remaining === null ? null : { remaining, limit: 50, reset_at: null };
     }
-    if (src.includes("radiogroup")) return { idle: false, hasStop: true, reply: "", limitHint: false, vi: false,
-      question: approved ? null : `1 video, ${scenario().price} credits. Approve Reject` };
+    if (src.includes("radiogroup")) {
+      if (scenario().stuckHome) return null;
+      return { idle: false, hasStop: true, reply: "", limitHint: false, vi: false,
+        question: approved ? null : `1 video, ${scenario().price} credits. Approve Reject` };
+    }
     if (src.includes("a2uiCount")) { note("snapshot"); return { path: "/", a2uiCount: 0, media: [], tail: "" }; }
+    if (src.includes("startBtn")) return "url=/ start=enabled dialog=yes page: home";
+    if (src.includes("start=")) return "url=/ start=enabled dialog=yes page: home";
+    if (src.includes("Start generation")) { note("dom-click"); return true; }
     return src.includes("mat-dialog-container") ? false : true;
   },
 };
@@ -133,5 +151,53 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         assert "reject" in events and "approve" not in events, events
     finally:
         worker.close()
+
+    # Overlay intercepts pointer events on Start: Escape dismisses it and real click retries.
+    worker_i = flow_bridge.SpaceWorker("p")
+    log_i = Path(worker_i.workdir, "worker.log")
+    try:
+        scenario.write_text(json.dumps({"start": 50, "asked": 50, "price": 12, "late": 0, "intercept": True}),
+                            encoding="utf-8")
+        seen = log_i.stat().st_size
+        status, body, code, keep = worker_i.run_job("paper boat", "16:9", 30, "video", 3, "360p")
+        events = [line[6:].strip() for line in log_i.read_text(encoding="utf-8")[seen:].splitlines()
+                  if line.startswith("EVENT ")]
+        assert (status, code) == (200, "ok"), (status, body, code, events)
+        assert events.index("start-intercepted") < events.index("key-Escape") < events.index("start"), events
+    finally:
+        worker_i.close()
+
+    # Stuck on Flow home page after clicking Start: fail fast with not_started + url diagnostic (no 240s hang).
+    worker_s = flow_bridge.SpaceWorker("p")
+    log_s = Path(worker_s.workdir, "worker.log")
+    try:
+        scenario.write_text(json.dumps({"start": 50, "asked": 50, "price": 12, "late": 0, "stuckHome": True}),
+                            encoding="utf-8")
+        seen = log_s.stat().st_size
+        # Keep the worker timeout long enough (35s) that only the fast-fail guard can trip inside test time.
+        orig_call = worker_s._call
+        def fast_start_call(payload, timeout):
+            return orig_call({**payload, "startTimeoutMs": 5000}, timeout)
+        worker_s._call = fast_start_call
+        status, body, code, keep = worker_s.run_job("cat", "16:9", 35, "image", None, None)
+        events = [line[6:].strip() for line in log_s.read_text(encoding="utf-8")[seen:].splitlines()
+                  if line.startswith("EVENT ")]
+        assert code == "not_started" and not keep and status == 502, (status, body, code, keep, events)
+        assert "url=/" in body["error"], body
+        assert "key-Escape" in events, events
+    finally:
+        worker_s.close()
+
+    # not_started is eligible for Auto profile failover (nothing generated or charged).
+    assert "not_started" in flow_bridge.SWITCH, flow_bridge.SWITCH
+    tried = []
+    def fake_attempt(prompt, ratio, timeout, kind, duration, resolution, profile, **_kw):
+        tried.append(profile)
+        if profile == "a":
+            return 502, {"error": "Flow did not leave the home page"}, "not_started"
+        return 200, {"b64": "aGVsbG8=", "mime": "image/png"}, "ok"
+    st, bd = flow_bridge.run_job("cat", "16:9", 30, "image", None, None, None,
+                                 attempt=fake_attempt, allowed=["a", "b"], pool=flow_bridge.FlowPool(2, 1, 8))
+    assert (st, bd.get("profile"), tried) == (200, "b", ["a", "b"]), (st, bd, tried)
 
 print("OK")

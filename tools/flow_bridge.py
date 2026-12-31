@@ -74,7 +74,7 @@ _PROFILES_INFLIGHT: tuple[threading.Event, list] | None = None
 _PROFILES_CACHE: tuple[float, list[dict]] | None = None
 
 # Auto moves to the next profile only for these: nothing was generated or charged.
-SWITCH = ("not_signed_in", "no_access", "no_profile", "no_credits", "needs_consent")
+SWITCH = ("not_signed_in", "no_access", "no_profile", "no_credits", "needs_consent", "not_started")
 NO_PROFILE = "no Flow profile is selected: tick at least one in the admin UI under Flow accounts"
 NO_CREDITS = re.compile(r"(?:not|n't) (?:have )?enough (?:\w+ )?credits|insufficient (?:\w+ )?credits"
                         r"|out of (?:\w+ )?credits|không (?:có )?đủ (?:số )?tín dụng|hết tín dụng")
@@ -328,21 +328,42 @@ async function runOne(job) {
     });
     const before = beforeState.media;
     const startBtn = 'loc=css:button[aria-label="Start generation"], button[aria-label="Bắt đầu tạo"]';
-    try {
-      await page.click(startBtn);
-    } catch (clickErr) {
-      // A dialog/backdrop can intercept pointer events; DOM click still fires Angular's handler.
-      const clicked = await page.evaluate(() => {
-        const norm = (s) => (s || "").normalize("NFC").trim();
-        const b = [...document.querySelectorAll("button[aria-label]")].find((el) =>
-          /^(Start generation|Bắt đầu tạo)$/.test(norm(el.getAttribute("aria-label"))));
-        if (!b || b.disabled || b.getAttribute("aria-disabled") === "true") return false;
-        b.click();
-        return true;
-      }).catch(() => false);
-      if (!clicked) throw clickErr;
-    }
-    const tail = async () => " | page: " + await page.evaluate(() => document.body.innerText.slice(-300));
+    const domClickStart = () => page.evaluate(() => {
+      const norm = (s) => (s || "").normalize("NFC").trim();
+      const b = [...document.querySelectorAll("button[aria-label]")].find((el) =>
+        /^(Start generation|Bắt đầu tạo)$/.test(norm(el.getAttribute("aria-label"))));
+      if (!b || b.disabled || b.getAttribute("aria-disabled") === "true") return false;
+      b.click();
+      return true;
+    }).catch(() => false);
+    const dismissOverlay = async () => {
+      if (page.keyboard && typeof page.keyboard.press === "function") {
+        await page.keyboard.press("Escape").catch(() => {});
+        await sleep(200);
+      }
+    };
+    const clickStart = async () => {
+      try {
+        await page.click(startBtn);
+      } catch (clickErr) {
+        // A dialog/backdrop can intercept pointer events: dismiss with Escape and retry real click first.
+        await dismissOverlay();
+        try {
+          await page.click(startBtn);
+        } catch (retryErr) {
+          const clicked = await domClickStart();
+          if (!clicked) throw retryErr || clickErr;
+        }
+      }
+    };
+    await clickStart();
+    const tail = async () => " | " + await page.evaluate(() => {
+      const dlg = document.querySelector("[role='dialog'], mat-dialog-container");
+      const btn = [...document.querySelectorAll("button[aria-label]")].find((el) =>
+        /^(Start generation|Bắt đầu tạo)$/.test((el.getAttribute("aria-label") || "").normalize("NFC").trim()));
+      const btnState = btn ? (btn.disabled || btn.getAttribute("aria-disabled") === "true" ? "disabled" : "enabled") : "missing";
+      return `url=${location.pathname} start=${btnState} dialog=${dlg ? "yes" : "no"} page: ` + document.body.innerText.slice(-300);
+    });
     const probe = () => page.evaluate(({ path, a2uiCount, tail: prevTail }) => {
       if (!location.pathname.includes("/project/") && !location.pathname.includes("/video/")) return null;
       const norm = (s) => (s || "").normalize("NFC").replace(/\u2019/g, "'").trim();
@@ -395,12 +416,30 @@ async function runOne(job) {
       return (await scan())?.player;
     };
     const findImage = async (loose = false) => (await scan({ loose }))?.image;
+    const START_TIMEOUT_MS = typeof job.startTimeoutMs === "number" ? Math.max(1000, job.startTimeoutMs) : 25000;
+    const START_RETRY_MS = Math.min(4000, Math.floor(START_TIMEOUT_MS / 2));
     const waitForMedia = async () => {
+      const startAttemptAt = Date.now();
+      let enteredWorkspace = false;
+      let startRetried = false;
       while (Date.now() < deadline) {
         await sleep(2000);
         const chat = await probe();
         const media = await scan();
-        if (!chat || !media) continue;
+        if (!chat || !media) {
+          if (!enteredWorkspace) {
+            const elapsed = Date.now() - startAttemptAt;
+            if (!startRetried && elapsed >= START_RETRY_MS) {
+              startRetried = true;
+              await dismissOverlay();
+              await clickStart().catch(() => {});
+            } else if (elapsed >= START_TIMEOUT_MS) {
+              fail("not_started", "Flow did not leave the home page after Start generation" + await tail());
+            }
+          }
+          continue;
+        }
+        enteredWorkspace = true;
         const state = { ...media, ...chat };
         reply = state.reply || reply;
         if (state.question && !approved) {
