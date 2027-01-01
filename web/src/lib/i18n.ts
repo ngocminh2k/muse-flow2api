@@ -924,6 +924,13 @@ const VI = {
   flow_accept_terms_label: "Chấp nhận điều khoản tải lên của Google",
   flow_accept_terms_desc: "Bật: bridge tự bấm đồng ý thay bạn. Tắt: không bấm gì, yêu cầu báo cần bạn chấp nhận.",
   flow_credits_checked: "Đã cập nhật credit Google Flow",
+  flow_concurrency_label: "Giới hạn luồng Flow song song",
+  flow_concurrency_desc: "Áp dụng ngay (hot-swap) cho Flow bridge, không cần khởi động lại.",
+  flow_max_concurrency_label: "Tổng tối đa (1–32)",
+  flow_max_per_profile_label: "Mỗi hồ sơ (1–16)",
+  flow_config_apply: "Áp dụng",
+  flow_config_saved: "Đã cập nhật luồng Flow (áp dụng ngay)",
+  flow_config_saved_offline: "Đã lưu luồng Flow (sẽ áp dụng khi bridge chạy lại)",
 } as const
 
 export type TextKey = keyof typeof VI
@@ -1818,6 +1825,13 @@ const EN: Record<TextKey, string> = {
   flow_accept_terms_label: "Accept Google's upload terms",
   flow_accept_terms_desc: "On: the bridge agrees to them for you. Off: nothing is clicked and the job says you need to accept.",
   flow_credits_checked: "Google Flow credits updated",
+  flow_concurrency_label: "Flow concurrent slots",
+  flow_concurrency_desc: "Applies live (hot-swap) to the Flow bridge without restarting.",
+  flow_max_concurrency_label: "Max total (1–32)",
+  flow_max_per_profile_label: "Per profile (1–16)",
+  flow_config_apply: "Apply",
+  flow_config_saved: "Flow concurrency updated (applied live)",
+  flow_config_saved_offline: "Flow concurrency saved (will apply when bridge starts)",
 }
 
 const DICTS: Record<Lang, Record<TextKey, string>> = { vi: VI, en: EN }

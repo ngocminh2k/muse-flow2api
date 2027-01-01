@@ -1246,6 +1246,10 @@ FLOW_PROFILES_FILE = os.path.join(CFG.data_dir, "flow_profiles.json")
 # Owner's Flow switches, off unless saved as true; tools/flow_bridge.py reads accept_terms
 FLOW_SETTINGS_FILE = os.path.join(CFG.data_dir, "flow_settings.json")
 _FLOW_SETTINGS_LOCK = threading.Lock()
+FLOW_CONFIG_FILE = os.path.join(CFG.data_dir, "flow_config.json")
+_FLOW_CONFIG_LOCK = threading.Lock()
+_FLOW_CONFIG_DEFAULTS = {"max_concurrency": 4, "max_per_profile": 2, "max_queue": 128}
+_FLOW_CONFIG_BOUNDS = {"max_concurrency": (1, 32), "max_per_profile": (1, 16), "max_queue": (0, 512)}
 
 MODELS = [
     {"id": "muse-spark", "object": "model", "owned_by": "muse",
@@ -5044,6 +5048,48 @@ def _flow_settings() -> dict[str, bool]:
     return {key: saved.get(key) is True for key in ("remove_logo", "accept_terms")}
 
 
+def _flow_saved_config() -> dict[str, int]:
+    try:
+        with open(FLOW_CONFIG_FILE, encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        saved = None
+    if not isinstance(saved, dict):
+        saved = {}
+    out = dict(_FLOW_CONFIG_DEFAULTS)
+    for key, (lo, hi) in _FLOW_CONFIG_BOUNDS.items():
+        val = saved.get(key)
+        if type(val) is int and lo <= val <= hi:
+            out[key] = val
+    return out
+
+
+def _flow_bridge_request(path: str, payload: dict | None = None, timeout: int = 8) -> dict:
+    token = os.environ.get("FLOW_BRIDGE_TOKEN", "").strip()
+    hint = "start tools/flow_bridge.py on the host and set FLOW_BRIDGE_TOKEN"
+    if not token:
+        raise HTTPException(503, f"Flow bridge token is missing: {hint}")
+    base = (os.environ.get("FLOW_BRIDGE_URL") or "http://host.docker.internal:18701/generate").rsplit("/", 1)[0]
+    headers = {"Authorization": f"Bearer {token}"}
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(base + path, data=data, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via a proxy
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = str(json.load(exc)["error"])
+        except (ValueError, KeyError, TypeError):
+            detail = f"HTTP {exc.code}"
+        raise HTTPException(exc.code if exc.code in (400, 401) else 503, f"Flow bridge: {detail}") from exc
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(503, f"Flow bridge unreachable: {hint} ({exc})") from exc
+
+
 def _flow_profiles() -> list[dict]:
     """Live ego-browser profiles with their selection, as the bridge sees them now (none is opened)."""
     token = os.environ.get("FLOW_BRIDGE_TOKEN", "").strip()
@@ -8321,6 +8367,13 @@ class FlowSettingsRequest(BaseModel):
     accept_terms: bool = Field(None, strict=True)
 
 
+class FlowConfigRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    max_concurrency: int | None = Field(default=None, ge=1, le=32, strict=True)
+    max_per_profile: int | None = Field(default=None, ge=1, le=16, strict=True)
+    max_queue: int | None = Field(default=None, ge=0, le=512, strict=True)
+
+
 @app.get("/admin/flow/settings")
 def admin_get_flow_settings(_=Depends(auth)):
     return _flow_settings()
@@ -8338,6 +8391,64 @@ def admin_set_flow_settings(req: FlowSettingsRequest, _=Depends(auth)):
             json.dump(settings, f)
         os.replace(tmp, FLOW_SETTINGS_FILE)
     return settings
+
+
+@app.get("/admin/flow/config")
+def admin_get_flow_config(_=Depends(auth)):
+    saved = _flow_saved_config()
+    try:
+        status = _flow_bridge_request("/status", timeout=5)
+        pool = status.get("pool") if isinstance(status, dict) else None
+        if isinstance(pool, dict):
+            return {
+                "max_concurrency": int(pool.get("max_concurrency", saved["max_concurrency"])),
+                "max_per_profile": int(pool.get("max_per_profile", saved["max_per_profile"])),
+                "max_queue": int(pool.get("max_queue", saved["max_queue"])),
+                "active_total": int(pool.get("active_total", 0)),
+                "waiting": int(pool.get("waiting", 0)),
+                "bridge_online": True,
+            }
+    except HTTPException:
+        pass
+    return {**saved, "active_total": 0, "waiting": 0, "bridge_online": False}
+
+
+@app.put("/admin/flow/config")
+def admin_set_flow_config(req: FlowConfigRequest, _=Depends(auth)):
+    changes = req.model_dump(exclude_unset=True)
+    if not changes or any(v is None for v in changes.values()):
+        raise HTTPException(400, "send max_concurrency, max_per_profile, or max_queue")
+    with _FLOW_CONFIG_LOCK:
+        cfg = {**_flow_saved_config(), **changes}
+        tmp = f"{FLOW_CONFIG_FILE}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        os.replace(tmp, FLOW_CONFIG_FILE)
+    applied_live = False
+    active_total = 0
+    waiting = 0
+    try:
+        res = _flow_bridge_request("/config", payload=changes, timeout=8)
+        pool = res.get("pool") if isinstance(res, dict) else None
+        if isinstance(pool, dict):
+            applied_live = True
+            cfg = {
+                "max_concurrency": int(pool.get("max_concurrency", cfg["max_concurrency"])),
+                "max_per_profile": int(pool.get("max_per_profile", cfg["max_per_profile"])),
+                "max_queue": int(pool.get("max_queue", cfg["max_queue"])),
+            }
+            active_total = int(pool.get("active_total", 0))
+            waiting = int(pool.get("waiting", 0))
+    except HTTPException as exc:
+        if exc.status_code == 400:
+            raise
+    return {
+        **cfg,
+        "active_total": active_total,
+        "waiting": waiting,
+        "bridge_online": applied_live,
+        "applied_live": applied_live,
+    }
 
 
 @app.get("/admin/flow/profiles")

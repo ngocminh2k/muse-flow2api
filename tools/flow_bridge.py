@@ -84,6 +84,12 @@ RATE_LIMIT = re.compile(r"đạt đến giới hạn|đạt giới hạn|vượt
                         r"|daily limit|usage limit|rate limit|daily image generation quota|quota for|0 images left"
                         r"|reached (?:your |the )?limit|limit reached"
                         r"|switch to (?:another model|nano banana)|try again later")
+HIGH_DEMAND = re.compile(
+    r"high demand|heavy traffic|experiencing (?:high|unusually high) (?:demand|load|traffic)"
+    r"|currently overloaded|overloaded|temporarily unavailable|too many requests"
+    r"|asking too fast|slow down|nhu cầu cao|lưu lượng (?:truy cập )?cao|quá tải"
+    r"|hỏi quá nhanh|hỏi chậm chút|tạm thời không khả dụng"
+)
 TAKEOVER = re.compile(r"control of this task space is with the user|takeover in the browser")
 POLICY = re.compile(r"polic|guideline|violat|chính sách|vi phạm|nguyên tắc")
 FAILURE = re.compile(r"something went wrong|\berror\b|\bfail(?:ed|ure|s)?\b"
@@ -212,9 +218,11 @@ async function fetchCredits() {
       if (!m) return null;
       const arr = JSON.parse(JSON.parse('"' + m[1] + '"'));
       if (!Array.isArray(arr)) return null;
-      const remaining = typeof arr[0] === "number" ? arr[0] : (typeof arr[5] === "number" ? arr[5] : null);
-      const limit = typeof arr[5] === "number" ? arr[5] : null;
       const resetAt = Array.isArray(arr[6]) && typeof arr[6][0] === "number" ? arr[6][0] : null;
+      // Google batchexecute/protobuf omits zero integers as null: when resetAt is present, null means 0 credits.
+      const remaining = typeof arr[0] === "number" ? arr[0]
+        : (typeof arr[5] === "number" ? arr[5] : (resetAt !== null ? 0 : null));
+      const limit = typeof arr[5] === "number" ? arr[5] : null;
       return remaining === null ? null : { remaining, limit, reset_at: resetAt };
     });
   } catch {
@@ -398,6 +406,7 @@ async function runOne(job) {
       const hasRetryButton = [...document.querySelectorAll("button")].some((b) =>
         !b.disabled && b.getAttribute("aria-disabled") !== "true" &&
         /^(try again|thử lại)$/i.test(norm(b.innerText)));
+      const highDemandHint = /high demand|heavy traffic|experiencing (?:high|unusually high) (?:demand|load|traffic)|currently overloaded|overloaded|temporarily unavailable|too many requests|asking too fast|slow down|nhu cầu cao|lưu lượng (?:truy cập )?cao|quá tải|hỏi quá nhanh|hỏi chậm chút|tạm thời không khả dụng/i.test(newText);
       const errorHint = /(something went wrong|please try again|generation failed|failed to generate|đã xảy ra lỗi|hãy thử lại|không thể tạo|không thành công)/i.test(newText)
         || (hasRetryButton && /error|lỗi|try again|thử lại/i.test(pageTail));
       const group = [...document.querySelectorAll('[role="radiogroup"], mat-radio-group')]
@@ -408,10 +417,11 @@ async function runOne(job) {
       return {
         idle: labels.some((l) => l === "Start generation" || l === "Bắt đầu tạo") && !hasStop,
         hasStop,
-        reply: a2uiReplies.at(-1) || fallbackReply || ((limitHint || noCreditsHint || errorHint) ? pageTail : ""),
+        reply: a2uiReplies.at(-1) || fallbackReply || ((limitHint || noCreditsHint || highDemandHint || errorHint) ? pageTail : ""),
         limitHint,
         noCreditsHint,
         maxOfferedCredits,
+        highDemandHint,
         errorHint,
         hasRetryButton,
         question: el ? norm(el.innerText) : null,
@@ -446,11 +456,12 @@ async function runOne(job) {
     }).catch(() => false);
     const START_TIMEOUT_MS = typeof job.startTimeoutMs === "number" ? Math.max(1000, job.startTimeoutMs) : 25000;
     const START_RETRY_MS = Math.min(4000, Math.floor(START_TIMEOUT_MS / 2));
+    const RETRY_DELAY_MS = typeof job.retryDelayMs === "number" ? Math.max(0, job.retryDelayMs) : 2500;
     const waitForMedia = async () => {
       const startAttemptAt = Date.now();
       let enteredWorkspace = false;
       let startRetried = false;
-      let tryAgainClicked = false;
+      let tryAgainCount = 0;
       let tryAgainAt = 0;
       while (Date.now() < deadline) {
         await sleep(2000);
@@ -517,12 +528,26 @@ async function runOne(job) {
         if (state.limitHint && !state.hasStop && !hasPendingVideo) {
           fail("declined", "Flow model limit reached");
         }
-        if (state.errorHint && !state.hasStop && (!hasPendingVideo || state.hasRetryButton)) {
-          if (tryAgainClicked && Date.now() - tryAgainAt < 8000) continue;
-          if (KIND === "image" && state.hasRetryButton && !tryAgainClicked) {
+        if (state.highDemandHint && !state.hasStop && (!hasPendingVideo || state.hasRetryButton)) {
+          if (tryAgainCount > 0 && Date.now() - tryAgainAt < 8000) continue;
+          if (KIND === "image" && state.hasRetryButton && tryAgainCount < 2) {
+            if (RETRY_DELAY_MS > 0) await sleep(RETRY_DELAY_MS);
             const retried = await clickRetry();
             if (retried) {
-              tryAgainClicked = true;
+              tryAgainCount += 1;
+              tryAgainAt = Date.now();
+              idleSince = null;
+              continue;
+            }
+          }
+          fail("high_demand", "Flow is under high demand");
+        }
+        if (state.errorHint && !state.hasStop && (!hasPendingVideo || state.hasRetryButton)) {
+          if (tryAgainCount > 0 && Date.now() - tryAgainAt < 8000) continue;
+          if (KIND === "image" && state.hasRetryButton && tryAgainCount < 1) {
+            const retried = await clickRetry();
+            if (retried) {
+              tryAgainCount += 1;
               tryAgainAt = Date.now();
               idleSince = null;
               continue;
@@ -716,9 +741,11 @@ const out = await Promise.all(NAMES.map(async (name) => {
       if (!m) return null;
       const arr = JSON.parse(JSON.parse('"' + m[1] + '"'));
       if (!Array.isArray(arr)) return null;
-      const remaining = typeof arr[0] === "number" ? arr[0] : (typeof arr[5] === "number" ? arr[5] : null);
-      const limit = typeof arr[5] === "number" ? arr[5] : null;
       const resetAt = Array.isArray(arr[6]) && typeof arr[6][0] === "number" ? arr[6][0] : null;
+      // Google batchexecute/protobuf omits zero integers as null: when resetAt is present, null means 0 credits.
+      const remaining = typeof arr[0] === "number" ? arr[0]
+        : (typeof arr[5] === "number" ? arr[5] : (resetAt !== null ? 0 : null));
+      const limit = typeof arr[5] === "number" ? arr[5] : null;
       return remaining === null ? null : { remaining, limit, reset_at: resetAt };
     });
     return res ? { name, ...res } : { name, error: "unavailable" };
@@ -1027,6 +1054,8 @@ def classify(code: str, reply: str, message: str = "") -> tuple[int, str]:
         return 503, message
     if code in ("not_signed_in", "no_access", "no_profile", "needs_consent"):
         return 503, message
+    if code == "high_demand":
+        return 503, (f"{message}: {reply}" if reply else message)
     if code == "timeout":
         return 504, message + (f" | last Flow reply: {reply}" if reply else "")
     if code == "no_credits":
@@ -1034,8 +1063,8 @@ def classify(code: str, reply: str, message: str = "") -> tuple[int, str]:
     if code not in ("declined", "failed"):
         return 502, message
     text = unicodedata.normalize("NFC", reply).lower().replace("\u2019", "'")
-    status = next((status for pattern, status in ((NO_CREDITS, 402), (RATE_LIMIT, 402), (POLICY, 400),
-                                                  (FAILURE, 502), (CANNOT, 400))
+    status = next((status for pattern, status in ((NO_CREDITS, 402), (HIGH_DEMAND, 503), (RATE_LIMIT, 402),
+                                                  (POLICY, 400), (FAILURE, 502), (CANNOT, 400))
                    if pattern.search(text)), 502)
     return status, f"{message}: {reply}"
 
@@ -1251,13 +1280,20 @@ class SpaceWorker:
             if "error" in result:
                 code = str(result.get("code") or "error")
                 err_msg = str(result["error"])
+                reply_str = str(result.get("reply") or "")
                 if TAKEOVER.search(err_msg.lower()):
                     code = "no_access"
-                status, message = classify(code, str(result.get("reply") or ""), err_msg)
+                if code == "high_demand" and result.get("approved"):
+                    code = "failed"
+                status, message = classify(code, reply_str, err_msg)
                 if status == 402 and code in ("declined", "failed") and not result.get("approved"):
                     code = "no_credits"
+                elif status == 503 and code in ("declined", "failed") and not result.get("approved"):
+                    norm_reply = unicodedata.normalize("NFC", reply_str).lower().replace("\u2019", "'")
+                    if HIGH_DEMAND.search(norm_reply):
+                        code = "high_demand"
                 # Keep the warm TaskSpace if the page itself is healthy (clean refusal or video credit skip);
-                # recycle on profile/auth/timeout/DOM errors so the next job gets a fresh space.
+                # recycle on profile/auth/timeout/DOM/high_demand errors so the next job gets a fresh space.
                 keep = (code == "declined" and status != 402) or (code == "no_credits" and kind == "video")
                 if not keep:
                     self.alive = False
@@ -1536,6 +1572,30 @@ class FlowPool:
     def set_warm_check(self, fn: Callable[[str], bool]) -> None:
         self._warm_check = fn
 
+    def set_limits(
+        self,
+        max_concurrency: int | None = None,
+        max_per_profile: int | None = None,
+        max_queue: int | None = None,
+    ) -> dict:
+        """Hot-swap pool limits at runtime and immediately wake queued waiters if capacity increased."""
+        with self._lock:
+            if max_concurrency is not None:
+                self.max_concurrency = min(32, max(1, int(max_concurrency)))
+            if max_per_profile is not None:
+                self.max_per_profile = min(16, max(1, int(max_per_profile)))
+            if max_queue is not None:
+                self.max_queue = min(512, max(0, int(max_queue)))
+            self._dispatch_locked()
+            return {
+                "active_total": self._active_total,
+                "active_by_profile": dict(self._active_by_profile),
+                "waiting": len(self._waiters),
+                "max_concurrency": self.max_concurrency,
+                "max_per_profile": self.max_per_profile,
+                "max_queue": self.max_queue,
+            }
+
     def cooldown(self, profile: str, seconds: float, kind: str = "all") -> None:
         """Temporarily deprioritize a broken/rate-limited profile (scoped to kind or 'all')."""
         if seconds <= 0:
@@ -1751,7 +1811,8 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
             background: str | None = None, mode: str | None = None, attempt=generate,
             pool: FlowPool | None = None, allowed: list[str] | None = None,
             queue_timeout: int | None = None, task_id: str | None = None,
-            credits_store: ProfileCreditsStore | None = None) -> tuple[int, dict]:
+            credits_store: ProfileCreditsStore | None = None,
+            high_demand_retries: int = 2, high_demand_delay: float = 3.0) -> tuple[int, dict]:
     """An explicit profile is tried alone; Auto spreads across least-loaded profiles and fails over on SWITCH.
 
     For kind == 'video', known credit balances gate profile eligibility (see video_credit_minimum);
@@ -1790,6 +1851,8 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
     scheduler = pool or POOL
     wait_budget = max(timeout, QUEUE_TIMEOUT if queue_timeout is None else queue_timeout)
     queue_deadline = time.monotonic() + wait_budget
+    hd_retries_left = max(0, int(high_demand_retries)) if kind == "image" else 0
+    retry_pool = list(remaining)
     last_name: str | None = None
     status, body = 502, {"error": "no Flow profile attempted"}
     if task_id:
@@ -1831,6 +1894,18 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
                 cool_scope = kind if code == "no_credits" else "all"
                 scheduler.cooldown(name, PROFILE_COOLDOWN, kind=cool_scope)
                 continue
+            if code == "high_demand":
+                cool_sec = min(PROFILE_COOLDOWN, 20.0 if kind == "image" else 30.0)
+                scheduler.cooldown(name, cool_sec, kind=kind)
+                if remaining:
+                    continue
+                if kind == "image" and hd_retries_left > 0 and time.monotonic() < queue_deadline:
+                    hd_retries_left -= 1
+                    wait_sec = min(max(0.0, float(high_demand_delay)), max(0.0, queue_deadline - time.monotonic()))
+                    if wait_sec > 0:
+                        time.sleep(wait_sec)
+                    remaining = list(retry_pool)
+                    continue
             if code == "ok":
                 scheduler.clear_cooldown(name, kind=kind)
             break
@@ -1924,18 +1999,63 @@ def load_int_env(name: str, default: int, minimum: int = 1, maximum: int = 64) -
 PROFILES = [p.strip() for p in (load_env("FLOW_PROFILES") or DEFAULT_PROFILES).split(",") if p.strip()]
 SELECTION = Path(__file__).resolve().parent.parent / "data" / "flow_profiles.json"  # written by app.py
 SETTINGS = SELECTION.with_name("flow_settings.json")  # written by app.py
+CONFIG_FILE = SELECTION.with_name("flow_config.json")  # written by app.py / POST /config
 QUEUE_TIMEOUT = load_int_env("FLOW_QUEUE_TIMEOUT", DEFAULT_QUEUE_TIMEOUT, 30, 3600)
 PROFILES_CACHE_TTL = float(load_int_env("FLOW_PROFILES_CACHE_TTL", int(DEFAULT_PROFILES_CACHE_TTL), 0, 60))
 PROFILE_COOLDOWN = float(load_int_env("FLOW_PROFILE_COOLDOWN", DEFAULT_PROFILE_COOLDOWN, 0, 3600))
 
+_CONFIG_BOUNDS = {
+    "max_concurrency": (1, 32),
+    "max_per_profile": (1, 16),
+    "max_queue": (0, 512),
+}
+
+
+def load_saved_config() -> dict[str, int]:
+    """Read persisted pool limits from data/flow_config.json; ignore missing or corrupt entries."""
+    try:
+        raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for key, (lo, hi) in _CONFIG_BOUNDS.items():
+        val = raw.get(key)
+        if type(val) is int and lo <= val <= hi:
+            out[key] = val
+    return out
+
+
+def save_config(values: dict[str, int]) -> dict[str, int]:
+    """Persist validated pool limits atomically so hot-swapped values survive bridge restarts."""
+    merged = {**load_saved_config()}
+    for key, (lo, hi) in _CONFIG_BOUNDS.items():
+        val = values.get(key)
+        if type(val) is int and lo <= val <= hi:
+            merged[key] = val
+    try:
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CONFIG_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(merged), encoding="utf-8")
+        os.replace(tmp, CONFIG_FILE)
+    except OSError:
+        pass
+    return merged
+
+
+_SAVED_CONFIG = load_saved_config()
 SPACES = SpacePool(
     idle_ttl=load_int_env("FLOW_SPACE_IDLE_TTL", DEFAULT_SPACE_IDLE_TTL, 0, 3600),
     max_jobs_per_space=load_int_env("FLOW_MAX_JOBS_PER_SPACE", DEFAULT_MAX_JOBS_PER_SPACE, 1, 500),
 )
 POOL = FlowPool(
-    max_concurrency=load_int_env("FLOW_MAX_CONCURRENCY", DEFAULT_MAX_CONCURRENCY, 1, 32),
-    max_per_profile=load_int_env("FLOW_MAX_PER_PROFILE", DEFAULT_MAX_PER_PROFILE, 1, 16),
-    max_queue=load_int_env("FLOW_MAX_QUEUE", DEFAULT_MAX_QUEUE, 0, 512),
+    max_concurrency=_SAVED_CONFIG.get(
+        "max_concurrency", load_int_env("FLOW_MAX_CONCURRENCY", DEFAULT_MAX_CONCURRENCY, 1, 32)),
+    max_per_profile=_SAVED_CONFIG.get(
+        "max_per_profile", load_int_env("FLOW_MAX_PER_PROFILE", DEFAULT_MAX_PER_PROFILE, 1, 16)),
+    max_queue=_SAVED_CONFIG.get(
+        "max_queue", load_int_env("FLOW_MAX_QUEUE", DEFAULT_MAX_QUEUE, 0, 512)),
     warm_check=SPACES.has_warm,
 )
 SPACES.bind_waiter_check(POOL.has_waiting_for)
@@ -1992,6 +2112,34 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 self.reply(502, {"error": str(exc)})
             return
+        if self.path == "/config":
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+                if not 0 < length <= 4096:
+                    raise ValueError("invalid body size")
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("body must be a JSON object")
+                def _opt_int(key: str, lo: int, hi: int) -> int | None:
+                    val = data.get(key)
+                    if val is None:
+                        return None
+                    if type(val) is not int or not lo <= val <= hi:
+                        raise ValueError(f"{key} must be an integer from {lo} to {hi}")
+                    return val
+                mc = _opt_int("max_concurrency", 1, 32)
+                mp = _opt_int("max_per_profile", 1, 16)
+                mq = _opt_int("max_queue", 0, 512)
+                snap = POOL.set_limits(max_concurrency=mc, max_per_profile=mp, max_queue=mq)
+                save_config({
+                    "max_concurrency": snap["max_concurrency"],
+                    "max_per_profile": snap["max_per_profile"],
+                    "max_queue": snap["max_queue"],
+                })
+                self.reply(200, {"pool": POOL.snapshot()})
+            except ValueError as exc:
+                self.reply(400, {"error": str(exc)})
+            return
         if self.path != "/generate":
             return self.reply(404, {"error": "not found"})
         try:
@@ -2016,9 +2164,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def selftest() -> None:
-    global SELECTION, SETTINGS
+    global SELECTION, SETTINGS, CONFIG_FILE
     SELECTION = Path(tempfile.gettempdir(), f"no-selection-{uuid.uuid4().hex}.json")  # ignore the real one
     SETTINGS = SELECTION.with_name(f"no-settings-{uuid.uuid4().hex}.json")
+    CONFIG_FILE = SELECTION.with_name(f"no-config-{uuid.uuid4().hex}.json")
     live = [{"id": n, "name": n, "isDefault": False} for n in PROFILES]
     globals()["ego_profiles"] = lambda max_age=0.0: [dict(p) for p in live]  # never the real browser
     hostile = 'a "b" \'c\' `d` ${process.exit(1)}\n\\ </script> \u2028 tiếng Việt'
@@ -2431,6 +2580,37 @@ def selftest() -> None:
     st_pref, b_pref = run_job("v", "16:9", 30, "video", 5, "360p", None,
                               attempt=cr_stub, pool=FlowPool(4, 2, 8), allowed=["b", "c"], credits_store=cs)
     assert st_pref == 200 and b_pref["profile"] == "c" and seen_cr == [("video", "c")], (st_pref, b_pref, seen_cr)
+    # Hot-swap pool limits: raising max_concurrency wakes a queued waiter immediately.
+    hs_pool = FlowPool(max_concurrency=1, max_per_profile=2, max_queue=4)
+    assert hs_pool.acquire(["a", "b"], time.monotonic() + 5) == "a"
+    woke: list[str | None] = []
+    wt = threading.Thread(target=lambda: woke.append(hs_pool.acquire(["a", "b"], time.monotonic() + 5)))
+    wt.start()
+    time.sleep(0.05)
+    assert woke == [], "waiter should block while max_concurrency=1"
+    hs_snap = hs_pool.set_limits(max_concurrency=2)
+    wt.join(timeout=2)
+    assert hs_snap["max_concurrency"] == 2 and len(woke) == 1 and woke[0] in ("a", "b"), (hs_snap, woke)
+    # Persisted flow_config.json round-trip ignores invalid/bool fields.
+    assert load_saved_config() == {}
+    save_config({"max_concurrency": 10, "max_per_profile": 3, "max_queue": 64})
+    assert load_saved_config() == {"max_concurrency": 10, "max_per_profile": 3, "max_queue": 64}
+    CONFIG_FILE.unlink(missing_ok=True)
+    # Protobuf 0-credit parsing is in both WORKER_SCRIPT and CREDITS_CHECK_SCRIPT; high_demand classifies as 503.
+    assert "(resetAt !== null ? 0 : null)" in WORKER_SCRIPT
+    assert "(resetAt !== null ? 0 : null)" in CHECK_CREDITS_SCRIPT
+    assert classify("high_demand", "Experiencing high demand", "Flow is under high demand")[0] == 503
+    assert classify("declined", "Bạn đang hỏi quá nhanh. Vui lòng hỏi chậm chút rồi thử lại.")[0] == 503
+    hd_seen: list[str] = []
+    def hd_failover(_p, _r, _t, _k, _d, _res, prof, **_kw):
+        hd_seen.append(prof)
+        if prof == "a":
+            return 503, {"error": "Flow is under high demand"}, "high_demand"
+        return 200, {"b64": "aGVsbG8=", "mime": "image/png"}, "ok"
+    st_hdf, bd_hdf = run_job("img", "16:9", 30, "image", None, None, None,
+                             attempt=hd_failover, pool=FlowPool(2, 1, 8), allowed=["a", "b"],
+                             high_demand_retries=1, high_demand_delay=0.01)
+    assert (st_hdf, bd_hdf.get("profile"), hd_seen) == (200, "b", ["a", "b"]), (st_hdf, bd_hdf, hd_seen)
 
     print("selftest OK")
 

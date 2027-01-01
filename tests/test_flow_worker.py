@@ -23,12 +23,12 @@ STUB = r"""
 const ASB = "https://flow.google.com/asb/";
 const { readFileSync, writeFileSync } = await import("node:fs");
 const scenario = () => JSON.parse(readFileSync(SCENARIO, "utf8"));
-let started = false, approved = false, retried = false, url = "about:blank", scans = 0;
+let started = false, approved = false, retried = false, retryClicks = 0, url = "about:blank", scans = 0;
 const note = (what) => console.log("EVENT " + what);
 const profiles = async () => [{ id: "1", name: "p", isDefault: false }];
 const fakePage = {
   url: async () => url,
-  goto: async (u) => { url = u; started = approved = retried = false; scans = 0; },
+  goto: async (u) => { url = u; started = approved = retried = false; retryClicks = 0; scans = 0; },
   waitForSelector: async (s) => { if (s.includes("Skip")) throw new Error("none"); },
   waitForFileChooser: async () => ({ setFiles: async () => note("upload") }),
   click: async (s) => {
@@ -58,6 +58,11 @@ const fakePage = {
         return { chips: 0, at: null, image: done ? ASB + "retried=s1600-rw" : null,
           player: null, tiles: 0, tileUrls: [], tileText: "", thumbnail: false };
       }
+      if (scenario().highDemand) {
+        const done = scenario().highDemand === "recover" && retryClicks >= 1;
+        return { chips: 0, at: null, image: done ? ASB + "hd-ok=s1600-rw" : null,
+          player: null, tiles: 0, tileUrls: [], tileText: "", thumbnail: false };
+      }
       const known = arg.before.includes(ASB + "source=s1");
       if (approved) note("scan known=" + known);
       const { late } = scenario();
@@ -85,13 +90,23 @@ const fakePage = {
         return { idle: false, hasStop: false, reply: "Something went wrong. Please try again.",
           limitHint: false, noCreditsHint: false, errorHint: true, hasRetryButton: true, vi: false, question: null };
       }
+      if (scenario().highDemand) {
+        if (scenario().highDemand === "recover" && retryClicks >= 1) {
+          return { idle: true, hasStop: false, reply: "", limitHint: false, noCreditsHint: false,
+            errorHint: false, highDemandHint: false, hasRetryButton: false, vi: false, question: null };
+        }
+        return { idle: false, hasStop: false,
+          reply: "We are experiencing high demand right now. Please try again shortly.",
+          limitHint: false, noCreditsHint: false, errorHint: false, highDemandHint: true,
+          hasRetryButton: scenario().highDemand !== "no_button", vi: false, question: null };
+      }
       return { idle: false, hasStop: true, reply: "", limitHint: false, vi: false,
         question: approved ? null : `1 video, ${scenario().price} credits. Approve Reject` };
     }
     if (src.includes("a2uiCount")) { note("snapshot"); return { path: "/", a2uiCount: 0, media: [], tail: "" }; }
     if (src.includes("startBtn")) return "url=/ start=enabled dialog=yes page: home";
     if (src.includes("start=")) return "url=/ start=enabled dialog=yes page: home";
-    if (src.includes("try again")) { retried = true; note("try-again"); return true; }
+    if (src.includes("try again")) { retried = true; retryClicks += 1; note("try-again"); return true; }
     if (src.includes("Start generation")) { note("dom-click"); return true; }
     if (src.includes("credentials")) return "data:image/png;base64,aGVsbG8=";
     return src.includes("mat-dialog-container") ? false : true;
@@ -273,6 +288,47 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         assert "try-again" not in events, events
     finally:
         worker_v.close()
+
+    # High demand on image with Try again button: auto-clicks Try again and succeeds (200 ok).
+    worker_hd = flow_bridge.SpaceWorker("p")
+    log_hd = Path(worker_hd.workdir, "worker.log")
+    try:
+        scenario.write_text(json.dumps({"start": 50, "asked": 50, "price": 6, "late": 0, "highDemand": "recover"}),
+                            encoding="utf-8")
+        orig_hd_call = worker_hd._call
+        worker_hd._call = lambda payload, timeout: orig_hd_call({**payload, "retryDelayMs": 50}, timeout)
+        seen = log_hd.stat().st_size
+        status, body, code, keep = worker_hd.run_job("cat", "16:9", 35, "image", None, None)
+        events = [line[6:].strip() for line in log_hd.read_text(encoding="utf-8")[seen:].splitlines()
+                  if line.startswith("EVENT ")]
+        assert (status, code, keep) == (200, "ok", True), (status, body, code, keep, events)
+        assert events.count("try-again") == 1, events
+    finally:
+        worker_hd.close()
+
+    # High demand on image without Try again button: fails fast with 503 high_demand so run_job retries cleanly.
+    worker_hd2 = flow_bridge.SpaceWorker("p")
+    try:
+        scenario.write_text(json.dumps({"start": 50, "asked": 50, "price": 6, "late": 0, "highDemand": "no_button"}),
+                            encoding="utf-8")
+        status, body, code, keep = worker_hd2.run_job("cat", "16:9", 35, "image", None, None)
+        assert (status, code, keep) == (503, "high_demand", False), (status, body, code, keep)
+        assert "high demand" in body["error"].lower(), body
+    finally:
+        worker_hd2.close()
+
+    # run_job automatically retries image on high_demand across profiles AND on a single pinned profile!
+    hd_calls = []
+    def hd_attempt(prompt, ratio, timeout, kind, duration, resolution, profile, **_kw):
+        hd_calls.append(profile)
+        if len(hd_calls) < 3:
+            return 503, {"error": "Flow is under high demand"}, "high_demand"
+        return 200, {"b64": "aGVsbG8=", "mime": "image/png"}, "ok"
+    st_hd, bd_hd = flow_bridge.run_job(
+        "cat", "16:9", 30, "image", None, None, "solo",
+        attempt=hd_attempt, allowed=["solo"], pool=flow_bridge.FlowPool(2, 1, 8),
+        high_demand_retries=2, high_demand_delay=0.01)
+    assert (st_hd, bd_hd.get("profile"), hd_calls) == (200, "solo", ["solo", "solo", "solo"]), (st_hd, bd_hd, hd_calls)
 
     # not_started is eligible for Auto profile failover (nothing generated or charged).
     assert "not_started" in flow_bridge.SWITCH, flow_bridge.SWITCH
