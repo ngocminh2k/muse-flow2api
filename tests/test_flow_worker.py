@@ -53,6 +53,16 @@ const fakePage = {
     const src = String(fn);
     if (fn === flowScan) {
       if (scenario().stuckHome) return null;
+      if (scenario().stuckProject) {
+        return { chips: 0, at: null, image: null, player: null, tiles: 0, tileUrls: [], tileText: "", thumbnail: false };
+      }
+      if (scenario().videoPostApproveFail) {
+        return { chips: 0, at: null, image: null, player: null, tiles: 0, tileUrls: [], tileText: "", thumbnail: false };
+      }
+      if (scenario().videoPreApproveRecover) {
+        return { chips: 0, at: null, image: null, player: approved ? ASB + "v-rec=m18" : null,
+          tiles: approved ? 1 : 0, tileUrls: [], tileText: "", thumbnail: approved };
+      }
       if (scenario().tryAgain) {
         const done = scenario().tryAgain === "recover" && retried;
         return { chips: 0, at: null, image: done ? ASB + "retried=s1600-rw" : null,
@@ -81,6 +91,30 @@ const fakePage = {
         const msg = "Choose a lower-cost option below. Use Omni 1.2 Flash at 360p for 5s (5 credits) Use Omni 1.2 Flash at 360p for 4s (4 credits)";
         return { idle: false, hasStop: false, reply: msg, limitHint: false, noCreditsHint: true,
           maxOfferedCredits: 5, vi: false, question: null };
+      }
+      if (scenario().stuckProject) {
+        return { idle: true, startEnabled: true, hasStop: false, reply: "", limitHint: false,
+          noCreditsHint: false, highDemandHint: false, errorHint: false, hasRetryButton: false, vi: false, question: null };
+      }
+      if (scenario().videoPostApproveFail) {
+        if (!approved) {
+          return { idle: false, hasStop: false, reply: "", limitHint: false, noCreditsHint: false,
+            highDemandHint: false, errorHint: false, hasRetryButton: false, vi: false,
+            question: "1 video, 6 credits. Approve Reject" };
+        }
+        return { idle: false, hasStop: false, reply: "Something went wrong. Please try again.",
+          limitHint: false, noCreditsHint: false, highDemandHint: false, errorHint: true, hasRetryButton: true,
+          vi: false, question: null };
+      }
+      if (scenario().videoPreApproveRecover) {
+        if (retryClicks < 1) {
+          return { idle: false, hasStop: false, reply: "Something went wrong. Please try again.",
+            limitHint: false, noCreditsHint: false, highDemandHint: false, errorHint: true, hasRetryButton: true,
+            vi: false, question: null };
+        }
+        return { idle: false, hasStop: false, reply: "", limitHint: false, noCreditsHint: false,
+          highDemandHint: false, errorHint: false, hasRetryButton: false, vi: false,
+          question: approved ? null : "1 video, 6 credits. Approve Reject" };
       }
       if (scenario().tryAgain) {
         if (scenario().tryAgain === "recover" && retried) {
@@ -274,20 +308,54 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     finally:
         worker_f.close()
 
-    # Video: fail fast with 502 failed and NEVER auto-click Try again (avoid double charge).
+    # Video BEFORE approval: Try again is safe (0 credits charged yet) -> retries once, approves, succeeds.
+    worker_vp = flow_bridge.SpaceWorker("p")
+    log_vp = Path(worker_vp.workdir, "worker.log")
+    try:
+        scenario.write_text(json.dumps({"start": 50, "asked": 50, "price": 6, "late": 0, "videoPreApproveRecover": True}),
+                            encoding="utf-8")
+        orig_vp = worker_vp._call
+        worker_vp._call = lambda payload, timeout: orig_vp({**payload, "retryDelayMs": 50}, timeout)
+        seen = log_vp.stat().st_size
+        status, body, code, keep = worker_vp.run_job("clip", "16:9", 35, "video", 6, "360p")
+        events = [line[6:].strip() for line in log_vp.read_text(encoding="utf-8")[seen:].splitlines()
+                  if line.startswith("EVENT ")]
+        assert (status, code, keep) == (200, "ok", True), (status, body, code, keep, events)
+        assert events.count("try-again") == 1 and events.count("approve") == 1, events
+    finally:
+        worker_vp.close()
+
+    # Video AFTER approval: fail fast with 502 failed and NEVER auto-click Try again (avoid double charge).
     worker_v = flow_bridge.SpaceWorker("p")
     log_v = Path(worker_v.workdir, "worker.log")
     try:
-        scenario.write_text(json.dumps({"start": 50, "asked": 50, "price": 6, "late": 0, "tryAgain": "fail"}),
+        scenario.write_text(json.dumps({"start": 50, "asked": 50, "price": 6, "late": 0, "videoPostApproveFail": True}),
                             encoding="utf-8")
         seen = log_v.stat().st_size
         status, body, code, keep = worker_v.run_job("clip", "16:9", 35, "video", 6, "360p")
         events = [line[6:].strip() for line in log_v.read_text(encoding="utf-8")[seen:].splitlines()
                   if line.startswith("EVENT ")]
         assert (status, code, keep) == (502, "failed", False), (status, body, code, keep, events)
-        assert "try-again" not in events, events
+        assert events.count("approve") == 1 and "try-again" not in events, events
     finally:
         worker_v.close()
+
+    # Stuck inside /project/ with start=enabled and empty reply: retries Start once, then fails fast with not_started.
+    worker_sp = flow_bridge.SpaceWorker("p")
+    log_sp = Path(worker_sp.workdir, "worker.log")
+    try:
+        scenario.write_text(json.dumps({"start": 50, "asked": 50, "price": 6, "late": 0, "stuckProject": True}),
+                            encoding="utf-8")
+        orig_sp = worker_sp._call
+        worker_sp._call = lambda payload, timeout: orig_sp({**payload, "graceMs": 1500}, timeout)
+        seen = log_sp.stat().st_size
+        status, body, code, keep = worker_sp.run_job("clip", "16:9", 35, "video", 6, "360p")
+        events = [line[6:].strip() for line in log_sp.read_text(encoding="utf-8")[seen:].splitlines()
+                  if line.startswith("EVENT ")]
+        assert (status, code, keep) == (502, "not_started", False), (status, body, code, keep, events)
+        assert events.count("start") == 2, events
+    finally:
+        worker_sp.close()
 
     # High demand on image with Try again button: auto-clicks Try again and succeeds (200 ok).
     worker_hd = flow_bridge.SpaceWorker("p")

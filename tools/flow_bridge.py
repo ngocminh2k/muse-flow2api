@@ -67,6 +67,7 @@ DEFAULT_SPACE_IDLE_TTL = 60
 DEFAULT_MAX_JOBS_PER_SPACE = 50
 DEFAULT_PROFILES_CACHE_TTL = 5.0
 DEFAULT_PROFILE_COOLDOWN = 120
+DEFAULT_SWW_COOLDOWN = 3600  # 1 hour hard rest after "Something went wrong"
 
 EGO_START_LOCK = threading.Lock()
 _PROFILES_LOCK = threading.Lock()
@@ -94,6 +95,7 @@ TAKEOVER = re.compile(r"control of this task space is with the user|takeover in 
 POLICY = re.compile(r"polic|guideline|violat|chính sách|vi phạm|nguyên tắc")
 FAILURE = re.compile(r"something went wrong|\berror\b|\bfail(?:ed|ure|s)?\b"
                      r"|(?<!xin )\blỗi\b|không thành công|thất bại")
+SOMETHING_WENT_WRONG = re.compile(r"something went wrong|đã xảy ra lỗi", re.IGNORECASE)
 CANNOT = re.compile(r"\bcan't\b|\bcannot\b|\bunable\b|không thể")
 
 # Which media on the page is the result. Passed to page.evaluate, so it is self-contained;
@@ -414,8 +416,12 @@ async function runOne(job) {
       let el = group;
       for (let i = 0; i < 3 && el?.parentElement && !/tín dụng|credit/i.test(norm(el.innerText)); i++) el = el.parentElement;
       const hasStop = labels.some((l) => l === "Stop" || l === "Dừng");
+      const startEnabled = [...document.querySelectorAll("button[aria-label]")].some((b) =>
+        /^(Start generation|Bắt đầu tạo)$/.test(norm(b.getAttribute("aria-label"))) &&
+        !b.disabled && b.getAttribute("aria-disabled") !== "true");
       return {
         idle: labels.some((l) => l === "Start generation" || l === "Bắt đầu tạo") && !hasStop,
+        startEnabled,
         hasStop,
         reply: a2uiReplies.at(-1) || fallbackReply || ((limitHint || noCreditsHint || highDemandHint || errorHint) ? pageTail : ""),
         limitHint,
@@ -457,10 +463,12 @@ async function runOne(job) {
     const START_TIMEOUT_MS = typeof job.startTimeoutMs === "number" ? Math.max(1000, job.startTimeoutMs) : 25000;
     const START_RETRY_MS = Math.min(4000, Math.floor(START_TIMEOUT_MS / 2));
     const RETRY_DELAY_MS = typeof job.retryDelayMs === "number" ? Math.max(0, job.retryDelayMs) : 2500;
+    const GRACE_MS = typeof job.graceMs === "number" ? Math.max(1000, job.graceMs) : grace;
     const waitForMedia = async () => {
       const startAttemptAt = Date.now();
       let enteredWorkspace = false;
       let startRetried = false;
+      let projectStartRetried = false;
       let tryAgainCount = 0;
       let tryAgainAt = 0;
       while (Date.now() < deadline) {
@@ -530,7 +538,8 @@ async function runOne(job) {
         }
         if (state.highDemandHint && !state.hasStop && (!hasPendingVideo || state.hasRetryButton)) {
           if (tryAgainCount > 0 && Date.now() - tryAgainAt < 8000) continue;
-          if (KIND === "image" && state.hasRetryButton && tryAgainCount < 2) {
+          const maxHdRetries = KIND === "image" ? 2 : (!approved ? 1 : 0);
+          if (state.hasRetryButton && tryAgainCount < maxHdRetries) {
             if (RETRY_DELAY_MS > 0) await sleep(RETRY_DELAY_MS);
             const retried = await clickRetry();
             if (retried) {
@@ -544,7 +553,9 @@ async function runOne(job) {
         }
         if (state.errorHint && !state.hasStop && (!hasPendingVideo || state.hasRetryButton)) {
           if (tryAgainCount > 0 && Date.now() - tryAgainAt < 8000) continue;
-          if (KIND === "image" && state.hasRetryButton && tryAgainCount < 1) {
+          // Before video spend approval, nothing has been charged so 1 Try again click is safe.
+          if (state.hasRetryButton && tryAgainCount < 1 && (KIND === "image" || !approved)) {
+            if (KIND === "video" && RETRY_DELAY_MS > 0) await sleep(RETRY_DELAY_MS);
             const retried = await clickRetry();
             if (retried) {
               tryAgainCount += 1;
@@ -557,13 +568,23 @@ async function runOne(job) {
         }
         if (!state.idle) { idleSince = null; continue; }
         idleSince ??= Date.now();
-        if (Date.now() - idleSince < grace || (KIND === "video" && state.thumbnail)) continue;
+        if (Date.now() - idleSince < GRACE_MS || (KIND === "video" && state.thumbnail)) continue;
         if (KIND === "image" && REF_FILES.length > 0) {
           const loose = await findImage(true);
           if (loose) return loose;
         }
         if (!approved && !state.tiles) {
           if (state.reply) fail("declined", "Flow did not start a generation");
+          if (state.startEnabled) {
+            if (!projectStartRetried) {
+              projectStartRetried = true;
+              idleSince = null;
+              await dismissOverlay();
+              await clickStart().catch(() => {});
+              continue;
+            }
+            fail("not_started", "Flow stayed idle in project with unsent prompt" + await tail());
+          }
         } else if (FAILED.test(state.reply + " " + state.tileText)) {
           reply = state.reply || state.tileText;
           fail("failed", "Flow reported that the generation failed");
@@ -1567,6 +1588,8 @@ class FlowPool:
         self._active_by_profile: dict[str, int] = {}
         # Cooldowns scoped by kind: "all" (auth/access/missing), "image" (image daily limit), "video" (video credits).
         self._cooldown_until: dict[str, dict[str, float]] = {"all": {}, "image": {}, "video": {}}
+        # Hard rest (e.g., 1h after "Something went wrong"): profile is strictly excluded until expiry.
+        self._rest_until: dict[str, float] = {}
         self._waiters: collections.deque[_QueueWaiter] = collections.deque()
 
     def set_warm_check(self, fn: Callable[[str], bool]) -> None:
@@ -1611,6 +1634,23 @@ class FlowPool:
             self._cooldown_until["all"].pop(profile, None)
             if kind in self._cooldown_until:
                 self._cooldown_until[kind].pop(profile, None)
+
+    def rest(self, profile: str, seconds: float) -> None:
+        """Hard-exclude a profile for `seconds` (never overridden even if it is the only candidate)."""
+        if seconds <= 0:
+            return
+        until = time.monotonic() + float(seconds)
+        with self._lock:
+            self._rest_until[profile] = max(self._rest_until.get(profile, 0.0), until)
+
+    def rest_remaining(self, profile: str) -> float:
+        now = time.monotonic()
+        with self._lock:
+            until = self._rest_until.get(profile, 0.0)
+            if until <= now:
+                self._rest_until.pop(profile, None)
+                return 0.0
+            return until - now
 
     def has_waiting_for(self, profile: str) -> bool:
         with self._lock:
@@ -1685,8 +1725,13 @@ class FlowPool:
         for bucket in self._cooldown_until.values():
             for p in [k for k, v in bucket.items() if v <= now]:
                 bucket.pop(p, None)
-        healthy = [n for n in candidates if self._cooldown_for(n, kind, now) == 0.0]
-        pool_candidates = healthy if healthy else list(candidates)
+        for p in [k for k, v in self._rest_until.items() if v <= now]:
+            self._rest_until.pop(p, None)
+        active_candidates = [n for n in candidates if self._rest_until.get(n, 0.0) <= now]
+        if not active_candidates:
+            return None
+        healthy = [n for n in active_candidates if self._cooldown_for(n, kind, now) == 0.0]
+        pool_candidates = healthy if healthy else active_candidates
         best: str | None = None
         best_key: tuple[int, int, float] | None = None
         for name in pool_candidates:
@@ -1714,6 +1759,7 @@ class FlowPool:
                 for k, v in bucket.items():
                     if v > now:
                         cooldowns[k] = max(cooldowns.get(k, 0.0), round(v - now, 1))
+            resting = {k: round(v - now, 1) for k, v in self._rest_until.items() if v > now}
             return {
                 "active_total": self._active_total,
                 "active_by_profile": dict(self._active_by_profile),
@@ -1722,6 +1768,7 @@ class FlowPool:
                 "max_per_profile": self.max_per_profile,
                 "max_queue": self.max_queue,
                 "cooldown_by_profile": cooldowns,
+                "resting_by_profile": resting,
             }
 
 
@@ -1812,7 +1859,8 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
             pool: FlowPool | None = None, allowed: list[str] | None = None,
             queue_timeout: int | None = None, task_id: str | None = None,
             credits_store: ProfileCreditsStore | None = None,
-            high_demand_retries: int = 2, high_demand_delay: float = 3.0) -> tuple[int, dict]:
+            high_demand_retries: int = 2, high_demand_delay: float = 3.0,
+            sww_cooldown: float | None = None) -> tuple[int, dict]:
     """An explicit profile is tried alone; Auto spreads across least-loaded profiles and fails over on SWITCH.
 
     For kind == 'video', known credit balances gate profile eligibility (see video_credit_minimum);
@@ -1849,6 +1897,23 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
         ))
         remaining = eligible
     scheduler = pool or POOL
+    sww_rest_sec = SWW_COOLDOWN if sww_cooldown is None else float(sww_cooldown)
+    resting_skipped: list[tuple[str, float]] = []
+    awake: list[str] = []
+    for n in remaining:
+        rem_rest = scheduler.rest_remaining(n)
+        if rem_rest > 0:
+            resting_skipped.append((n, rem_rest))
+        else:
+            awake.append(n)
+    if not awake and resting_skipped:
+        soonest_name, soonest_sec = min(resting_skipped, key=lambda x: x[1])
+        mins = max(1, int(round(soonest_sec / 60.0)))
+        return 503, {
+            "error": f'profile {soonest_name}: resting for {mins}m after "Something went wrong"',
+            "profile": soonest_name,
+        }
+    remaining = awake
     wait_budget = max(timeout, QUEUE_TIMEOUT if queue_timeout is None else queue_timeout)
     queue_deadline = time.monotonic() + wait_budget
     hd_retries_left = max(0, int(high_demand_retries)) if kind == "image" else 0
@@ -1906,6 +1971,17 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
                         time.sleep(wait_sec)
                     remaining = list(retry_pool)
                     continue
+            if code == "failed" and SOMETHING_WENT_WRONG.search(str(body.get("error") or "")):
+                if sww_rest_sec > 0:
+                    scheduler.rest(name, sww_rest_sec)
+                    sys.stdout.write(f"flow {kind}: profile {name}: resting {int(sww_rest_sec)}s after Something went wrong\n")
+                    sys.stdout.flush()
+                if kind == "image" and remaining:
+                    remaining = [n for n in remaining if scheduler.rest_remaining(n) <= 0]
+                    if remaining:
+                        continue
+            elif code == "failed" and kind == "video":
+                scheduler.cooldown(name, min(PROFILE_COOLDOWN, 20.0), kind="video")
             if code == "ok":
                 scheduler.clear_cooldown(name, kind=kind)
             break
@@ -2003,6 +2079,7 @@ CONFIG_FILE = SELECTION.with_name("flow_config.json")  # written by app.py / POS
 QUEUE_TIMEOUT = load_int_env("FLOW_QUEUE_TIMEOUT", DEFAULT_QUEUE_TIMEOUT, 30, 3600)
 PROFILES_CACHE_TTL = float(load_int_env("FLOW_PROFILES_CACHE_TTL", int(DEFAULT_PROFILES_CACHE_TTL), 0, 60))
 PROFILE_COOLDOWN = float(load_int_env("FLOW_PROFILE_COOLDOWN", DEFAULT_PROFILE_COOLDOWN, 0, 3600))
+SWW_COOLDOWN = float(load_int_env("FLOW_SWW_COOLDOWN", DEFAULT_SWW_COOLDOWN, 0, 86400))
 
 _CONFIG_BOUNDS = {
     "max_concurrency": (1, 32),
@@ -2611,6 +2688,29 @@ def selftest() -> None:
                              attempt=hd_failover, pool=FlowPool(2, 1, 8), allowed=["a", "b"],
                              high_demand_retries=1, high_demand_delay=0.01)
     assert (st_hdf, bd_hdf.get("profile"), hd_seen) == (200, "b", ["a", "b"]), (st_hdf, bd_hdf, hd_seen)
+    # "Something went wrong" puts the profile on a strict rest (default 3600s = 1h); skips it and refuses when alone.
+    sww_pool = FlowPool(2, 1, 8)
+    sww_calls: list[str] = []
+    def sww_attempt(_p, _r, _t, _k, _d, _res, prof, **_kw):
+        sww_calls.append(prof)
+        if prof == "a" and len(sww_calls) == 1:
+            return 502, {"error": "Flow reported that the generation failed: Something went wrong. Please try again."}, "failed"
+        return 200, {"b64": "aGVsbG8=", "mime": "image/png"}, "ok"
+    st_sww1, bd_sww1 = run_job("v", "16:9", 30, "video", 5, "360p", "a",
+                               attempt=sww_attempt, pool=sww_pool, allowed=["a", "b"], sww_cooldown=0.15)
+    assert st_sww1 == 502 and sww_pool.rest_remaining("a") > 0 and "a" in sww_pool.snapshot()["resting_by_profile"]
+    # While resting: pinned "a" is rejected immediately with 503 (never invokes attempt); Auto skips "a" -> picks "b".
+    st_sww2, bd_sww2 = run_job("v", "16:9", 30, "video", 5, "360p", "a",
+                               attempt=sww_attempt, pool=sww_pool, allowed=["a", "b"], sww_cooldown=0.15)
+    assert st_sww2 == 503 and "resting" in bd_sww2["error"] and sww_calls == ["a"], (st_sww2, bd_sww2, sww_calls)
+    st_sww3, bd_sww3 = run_job("v", "16:9", 30, "video", 5, "360p", None,
+                               attempt=sww_attempt, pool=sww_pool, allowed=["a", "b"], sww_cooldown=0.15)
+    assert st_sww3 == 200 and bd_sww3["profile"] == "b" and sww_calls == ["a", "b"], (st_sww3, bd_sww3, sww_calls)
+    # After rest expires, "a" is eligible again.
+    time.sleep(0.18)
+    st_sww4, bd_sww4 = run_job("v", "16:9", 30, "video", 5, "360p", "a",
+                               attempt=sww_attempt, pool=sww_pool, allowed=["a", "b"], sww_cooldown=0.15)
+    assert st_sww4 == 200 and bd_sww4["profile"] == "a" and sww_calls == ["a", "b", "a"], (st_sww4, bd_sww4, sww_calls)
 
     print("selftest OK")
 
