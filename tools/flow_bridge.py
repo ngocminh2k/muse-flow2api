@@ -430,6 +430,7 @@ async function runOne(job) {
         highDemandHint,
         errorHint,
         hasRetryButton,
+        uploadFailed: /failed to upload|upload failed|tải lên thất bại|không thể tải lên/i.test(pageTail),
         question: el ? norm(el.innerText) : null,
         vi: !!group && norm(group.innerText).includes("Từ chối"),
       };
@@ -491,6 +492,11 @@ async function runOne(job) {
         enteredWorkspace = true;
         const state = { ...media, ...chat };
         reply = state.reply || reply;
+        // Flow attaches the chip locally at once; the real upload can still fail after Start.
+        if (REF_FILES.length > 0 && !approved && !state.hasStop &&
+            (state.uploadFailed || /no images in your project yet|didn't attach the input image|attach the image you'd like to use|attach or upload the input image/i.test(reply))) {
+          fail("error", "Flow failed to upload the reference file" + await tail());
+        }
         if (state.question && !approved) {
           idleSince = null;
           if (KIND !== "video") continue;
