@@ -306,6 +306,7 @@ async function runOne(job) {
       while (Date.now() < uploadDeadline) {
         await dismissMediaConsentDialog(job.acceptTerms);
         attached = await page.evaluate((expected) => {
+          if (/flow is experiencing high demand/i.test(document.body.innerText)) return "high_demand";
           const imgChips = [...document.querySelectorAll("flow-static-image-chip img.chip-image")];
           const vidChips = [...document.querySelectorAll("flow-static-video-chip video.chip-video")];
           if (imgChips.length + vidChips.length < expected) return false;
@@ -315,6 +316,7 @@ async function runOne(job) {
           if (bar && bar.querySelector('mat-spinner, mat-progress-spinner, [role="progressbar"]')) return false;
           return true;
         }, REF_FILES.length);
+        if (attached === "high_demand") fail("upload_high_demand", "Flow is experiencing high demand during upload");
         if (attached) break;
         await sleep(500);
       }
@@ -376,7 +378,9 @@ async function runOne(job) {
       return `url=${location.pathname} start=${btnState} dialog=${dlg ? "yes" : "no"} page: ` + document.body.innerText.slice(-300);
     });
     const probe = () => page.evaluate(({ path, a2uiCount, tail: prevTail }) => {
-      if (!location.pathname.includes("/project/") && !location.pathname.includes("/video/")) return null;
+      if (!location.pathname.includes("/project/") && !location.pathname.includes("/video/")) {
+        return /flow is experiencing high demand/i.test(document.body.innerText) ? "high_demand" : null;
+      }
       const norm = (s) => (s || "").normalize("NFC").replace(/\u2019/g, "'").trim();
       const labels = [...document.querySelectorAll("button[aria-label]")]
         .map((b) => b.getAttribute("aria-label").normalize("NFC"));
@@ -475,6 +479,7 @@ async function runOne(job) {
       while (Date.now() < deadline) {
         await sleep(2000);
         const chat = await probe();
+        if (chat === "high_demand") fail(REF_FILES.length && !approved ? "upload_high_demand" : "high_demand", "Flow is experiencing high demand");
         const media = await scan();
         if (!chat || !media) {
           if (!enteredWorkspace) {
@@ -495,6 +500,7 @@ async function runOne(job) {
         // Flow attaches the chip locally at once; the real upload can still fail after Start.
         if (REF_FILES.length > 0 && !approved && !state.hasStop &&
             (state.uploadFailed || /no images in your project yet|didn't attach the input image|attach the image you'd like to use|attach or upload the input image/i.test(reply))) {
+          if (state.highDemandHint) fail("upload_high_demand", "Flow is experiencing high demand during upload");
           fail("error", "Flow failed to upload the reference file" + await tail());
         }
         if (state.question && !approved) {
@@ -1081,7 +1087,7 @@ def classify(code: str, reply: str, message: str = "") -> tuple[int, str]:
         return 503, message
     if code in ("not_signed_in", "no_access", "no_profile", "needs_consent"):
         return 503, message
-    if code == "high_demand":
+    if code in ("high_demand", "upload_high_demand"):
         return 503, (f"{message}: {reply}" if reply else message)
     if code == "timeout":
         return 504, message + (f" | last Flow reply: {reply}" if reply else "")
@@ -1702,12 +1708,15 @@ class FlowPool:
 
     def _dispatch_locked(self) -> None:
         """Wake eligible waiters in strict FIFO order while slots remain available."""
-        if not self._waiters or self._active_total >= self.max_concurrency:
+        if not self._waiters:
             return
         remaining: collections.deque[_QueueWaiter] = collections.deque()
         while self._waiters:
             w = self._waiters.popleft()
             if w.cancelled:
+                continue
+            if all(self._rest_until.get(n, 0) > time.monotonic() for n in w.candidates):
+                w.event.set()
                 continue
             picked = self._pick(w.candidates, kind=w.kind)
             if picked is not None:
@@ -1904,22 +1913,6 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
         remaining = eligible
     scheduler = pool or POOL
     sww_rest_sec = SWW_COOLDOWN if sww_cooldown is None else float(sww_cooldown)
-    resting_skipped: list[tuple[str, float]] = []
-    awake: list[str] = []
-    for n in remaining:
-        rem_rest = scheduler.rest_remaining(n)
-        if rem_rest > 0:
-            resting_skipped.append((n, rem_rest))
-        else:
-            awake.append(n)
-    if not awake and resting_skipped:
-        soonest_name, soonest_sec = min(resting_skipped, key=lambda x: x[1])
-        mins = max(1, int(round(soonest_sec / 60.0)))
-        return 503, {
-            "error": f'profile {soonest_name}: resting for {mins}m after "Something went wrong"',
-            "profile": soonest_name,
-        }
-    remaining = awake
     wait_budget = max(timeout, QUEUE_TIMEOUT if queue_timeout is None else queue_timeout)
     queue_deadline = time.monotonic() + wait_budget
     hd_retries_left = max(0, int(high_demand_retries)) if kind == "image" else 0
@@ -1941,6 +1934,10 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
             if name is None:
                 if last_name is not None:
                     break
+                seconds, profile_name = min((scheduler.rest_remaining(n), n) for n in remaining)
+                if seconds > 0:
+                    mins = max(1, round(seconds / 60))
+                    return 503, {"error": f"profile {profile_name}: resting for {mins}m", "profile": profile_name}
                 return 429, {"error": "Flow bridge is busy: timed out waiting for a free slot"}
             remaining.remove(name)
             last_name = name
@@ -1955,10 +1952,17 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
                         **({"mode": mode} if mode else {}))
                 except Exception as exc:  # noqa: BLE001
                     status, body, code = 502, {"error": str(exc)}, "error"
+                # Mark the profile before release dispatches the next queued job.
+                if code == "upload_high_demand":
+                    scheduler.rest(name, 900)
+                elif code == "failed" and SOMETHING_WENT_WRONG.search(str(body.get("error") or "")):
+                    scheduler.rest(name, sww_rest_sec)
             finally:
                 scheduler.release(name)
             sys.stdout.write(f"flow {kind}: profile {name}: {code} {status}\n")
             sys.stdout.flush()
+            if code == "upload_high_demand":
+                continue
             if code in SWITCH:
                 # Credits/quota cooldown is scoped to the current kind so video credit exhaustion
                 # never blocks image generation (and image daily limit never blocks video).
@@ -1979,7 +1983,6 @@ def run_job(prompt: str, ratio: str, timeout: int, kind: str, duration: int | No
                     continue
             if code == "failed" and SOMETHING_WENT_WRONG.search(str(body.get("error") or "")):
                 if sww_rest_sec > 0:
-                    scheduler.rest(name, sww_rest_sec)
                     sys.stdout.write(f"flow {kind}: profile {name}: resting {int(sww_rest_sec)}s after Something went wrong\n")
                     sys.stdout.flush()
                 if kind == "image" and remaining:
@@ -2696,6 +2699,19 @@ def selftest() -> None:
     assert (st_hdf, bd_hdf.get("profile"), hd_seen) == (200, "b", ["a", "b"]), (st_hdf, bd_hdf, hd_seen)
     # "Something went wrong" puts the profile on a strict rest (default 3600s = 1h); skips it and refuses when alone.
     sww_pool = FlowPool(2, 1, 8)
+    upload_pool = FlowPool(1, 1, 8)
+    def upload_attempt(*args, **kwargs):
+        if args[6] == "a":
+            return 503, {"error": "Flow is experiencing high demand during upload"}, "upload_high_demand"
+        return 200, {}, "ok"
+
+    def upload_job(profile):
+        return run_job("v", "16:9", 30, "image", None, None, profile,
+                       attempt=upload_attempt, pool=upload_pool, allowed=["a", "b"])
+
+    assert upload_job("a")[0] == 503 and 899 < upload_pool.rest_remaining("a") <= 900
+    assert "resting for 15m" in upload_job("a")[1]["error"]
+    assert upload_job(None)[1]["profile"] == "b"
     sww_calls: list[str] = []
     def sww_attempt(_p, _r, _t, _k, _d, _res, prof, **_kw):
         sww_calls.append(prof)

@@ -51,6 +51,10 @@ const fakePage = {
   mouse: { click: async () => note("tile click") },
   evaluate: async (fn, arg) => {
     const src = String(fn);
+    if (scenario().uploadDemand && src.includes("const imgChips")) {
+      globalThis.document = { body: { innerText: "Failed\nFlow is experiencing high demand. Please try again later" } };
+      return fn(arg);
+    }
     if (fn === flowScan) {
       if (scenario().stuckHome) return null;
       if (scenario().stuckProject) {
@@ -86,6 +90,7 @@ const fakePage = {
       return remaining === null ? null : { remaining, limit: 50, reset_at: null };
     }
     if (src.includes("radiogroup")) {
+      if (scenario().projectDemand) return { uploadFailed: true, highDemandHint: true, hasStop: false };
       if (scenario().stuckHome) return null;
       if (scenario().lowCostReply) {
         const msg = "Choose a lower-cost option below. Use Omni 1.2 Flash at 360p for 5s (5 credits) Use Omni 1.2 Flash at 360p for 4s (4 credits)";
@@ -384,6 +389,18 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         assert "high demand" in body["error"].lower(), body
     finally:
         worker_hd2.close()
+
+    for phase in ("uploadDemand", "projectDemand"):
+        worker = flow_bridge.SpaceWorker("p")
+        try:
+            scenario.write_text(json.dumps({"start": 50, "asked": 50, phase: True}), encoding="utf-8")
+            status, body, code, keep = worker.run_job("cat", "16:9", 30, "video", 3, "360p",
+                                                      images=((b"ref", ".png"),))
+            assert (status, code, keep) == (503, "upload_high_demand", False), (status, body, code)
+            events = Path(worker.workdir, "worker.log").read_text(encoding="utf-8")
+            assert "EVENT approve" not in events and ("EVENT start" in events) == (phase == "projectDemand")
+        finally:
+            worker.close()
 
     # run_job automatically retries image on high_demand across profiles AND on a single pinned profile!
     hd_calls = []
