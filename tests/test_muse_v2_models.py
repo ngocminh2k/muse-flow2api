@@ -6,12 +6,13 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 
 def import_app(home):
     os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home, MUSE2API_KEY="test-only")
-    spec = importlib.util.spec_from_file_location("muse_v2_candidate", ROOT / "app.py")
+    spec = importlib.util.spec_from_file_location("muse_v2_candidate", ROOT / "src" / "muse2api" / "app.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -32,11 +33,11 @@ def main():
             assert app.resolve_model(name) == want, (name, app.resolve_model(name))
         print("PASS: Muse Video 2 / Image 2 model ids and aliases")
 
-        # 2. duration 4–30 s
+        # 2. duration 4 to 30 s
         assert [app.video_seconds(x) for x in (None, 0, 2, 4, 10, 25, 30, 45)] == [6, 6, 4, 4, 10, 25, 30, 30]
-        assert "duration exactly 25 seconds" in app.build_video_prompt(V(prompt="x", duration=25, aspect_ratio="9:16"))
-        assert "duration exactly 30 seconds" in app.build_video_prompt(V(prompt="x", duration=60))
-        print("PASS: duration clamps to 4–30 seconds")
+        assert "duration strictly 25 seconds" in app.build_video_prompt(V(prompt="x", duration=25, aspect_ratio="9:16"))
+        assert "duration strictly 30 seconds" in app.build_video_prompt(V(prompt="x", duration=60))
+        print("PASS: duration clamps to 4 to 30 seconds")
 
         # 3. six aspect ratios
         cases = {"21:9": "21:9", "16:9": "16:9", "4:3": "4:3", "1:1": "1:1", "3:4": "3:4", "9:16": "9:16",
@@ -58,17 +59,17 @@ def main():
 
         # 4. official @Image1 / @Video1 / @Audio1 tags
         tags = app.build_video_prompt(V(prompt="@Image2 walks into @Image1", images=["a", "b"]), ["image", "image"])
-        assert "[\u56fe1] / @Image1 is attachment #1 (image)" in tags and "[\u56fe2] / @Image2 is attachment #2 (image)" in tags
-        assert "use each image as described below" in tags
+        assert "@Image1 is attachment 1 (image)" in tags and "@Image2 is attachment 2 (image)" in tags
+        assert "follow the description below for each image's role" in tags
         mixed = app.build_video_prompt(V(prompt="x", images=["a"], videos=["v"], audios=["s"]),
                                        ["image", "video", "audio"])
-        assert "@Video1 is attachment #2 (video)" in mixed and "@Audio1 is attachment #3 (audio file)" in mixed
+        assert "@Video1 is attachment 2 (video)" in mixed and "@Audio1 is attachment 3 (audio clip)" in mixed
         print("PASS: @Image/@Video/@Audio tags and legend")
 
         # 5. video_mode
         edit = app.build_video_prompt(V(prompt="make the dress red", videos=["v"], images=["i"], video_mode="edit"),
                                       ["video", "image"])
-        assert "do not continue it" in edit and "This is a video editing task" in edit
+        assert "do not continue it" in edit and "Video editing task" in edit
         extend = app.build_video_prompt(V(prompt="she walks away", videos=["v"], video_mode="extend"), ["video"])
         assert "Continue seamlessly from the end of @Video1" in extend
         plain = app.build_video_prompt(V(prompt="x", videos=["v"]), ["video"])
@@ -78,6 +79,32 @@ def main():
         refs, kinds = app.videos_first(["img", "vid", "aud"], ["image", "video", "audio"])
         assert refs == ["vid", "img", "aud"] and kinds == ["video", "image", "audio"]
         print("PASS: video_mode edit / extend instructions and video-first ordering")
+
+        # 6. single-image @Image1 / [图1] non-first-frame handling and direct-generation rules
+        single_tag_vid = app.build_video_prompt(V(prompt="Empty room first, then @Image1 enters at 4s", images=["a"]), ["image"])
+        assert "Attachment map: @Image1 is attachment 1 (image)" in single_tag_vid
+        assert "strictly as the first frame" not in single_tag_vid
+        assert "do not force a reference image as frame 0 unless requested" in single_tag_vid
+        assert "image-to-video" not in single_tag_vid
+        assert "Direct execution rule:" in single_tag_vid
+        single_tag_img = app.build_image_prompt(app.ImageRequest(prompt="Put @Image1 on a neon billboard", images=["a"]), ["image"])
+        assert "Attachment map: @Image1 is attachment 1 (image)" in single_tag_img
+        assert "Direct output requirement:" in single_tag_img
+        print("PASS: single-image @Image1 tags and direct-generation rules")
+
+        # 7. seconds alias and duration-aware tiered default_video_timeout
+        assert "duration strictly 28 seconds" in app.build_video_prompt(V(prompt="x", seconds=28))
+        assert app.default_video_timeout(6, 600) == 420
+        assert app.default_video_timeout(12, 600) == 420
+        assert app.default_video_timeout(13, 600) == 600
+        assert app.default_video_timeout(20, 600) == 600
+        assert app.default_video_timeout(21, 600) == 840
+        assert app.default_video_timeout(30, 600) == 840
+        assert app.default_video_timeout(10, 720) == 720
+        assert app.default_video_timeout(30, 720) == 840
+        assert app.default_video_timeout(30, 900) == 900
+        assert app.default_video_timeout(30, 300) == 300
+        print("PASS: seconds alias and duration-aware tiered video timeouts")
 
 
 if __name__ == "__main__":

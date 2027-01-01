@@ -10,12 +10,13 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
-spec = importlib.util.spec_from_file_location("muse_engine_candidate", ROOT / "engine.py")
+spec = importlib.util.spec_from_file_location("muse_engine_candidate", ROOT / "src" / "muse2api" / "engine.py")
 engine_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(engine_module)
 
-tree = ast.parse((ROOT / "engine.py").read_text(encoding="utf-8"))
+tree = ast.parse((ROOT / "src" / "muse2api" / "engine.py").read_text(encoding="utf-8"))
 method = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_wait_ws_ready")
 expression = next(n.args[0].value for n in ast.walk(method)
                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "js")
@@ -79,10 +80,10 @@ def wait_case(states, timeout=600, expect="video"):
         return e._wait_attachment("", timeout, expect)
 
 
-refusal = "\u89c6\u9891\u6ca1\u751f\u6210\u6210\u529f\uff1a\u4f60\u8fd9\u4e2a\u8d26\u53f7\u6240\u5728\u7684\u56fd\u5bb6/\u5730\u533a\u76ee\u524d\u4e0d\u652f\u6301\u89c6\u9891\u751f\u6210\uff0c\u8fd9\u662f\u6301\u7eed\u9650\u5236\u3002"
+refusal = "视频没生成成功：你这个账号所在的国家/地区目前不支持视频生成，这是持续限制。"
 try:
     wait_case([
-        {"stop": True, "tail": "\u6b63\u5728\u5904\u7406", "path": "/thread/new"},
+        {"stop": True, "tail": "正在处理", "path": "/thread/new"},
         {"stop": False, "tail": refusal, "path": "/thread/new"},
     ])
 except engine_module.MuseModelRefusalError as exc:

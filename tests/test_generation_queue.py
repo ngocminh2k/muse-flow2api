@@ -12,12 +12,13 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 HOME = tempfile.TemporaryDirectory(prefix='muse-scheduler-test-')
 os.environ.update(MUSE2API_HOME=HOME.name, MUSE2API_PROFILE_ROOT=HOME.name,
                   MUSE2API_KEY='scheduler-test', MUSE2API_AUTO_UPDATE='0')
-import app
-from generation_timing import QueuePolicy, QueueSettings, TaskTiming
+from muse2api import app
+from muse2api.generation_timing import QueuePolicy, QueueSettings, TaskTiming
 
 
 
@@ -77,13 +78,19 @@ class GenerationQueueTests(unittest.TestCase):
         generate.assert_not_called()
 
     def test_failed_job_keeps_account_and_durations(self):
-        with patch.object(app.engine,'generate',side_effect=app.MuseModelRefusalError('\u53ea\u6709\u6587\u5b57\uff0c\u65e0\u5a92\u4f53')):
+        with patch.object(app.engine,'generate',side_effect=app.MuseModelRefusalError('只有文字，无媒体')):
             result=asyncio.run(app.create_video(app.VideoRequest(prompt='x')))
             until=time.monotonic()+2
             while app.store.get_task(result['id'])['status'] in ['queued','processing'] and time.monotonic()<until:time.sleep(.01)
         task=app.store.get_task(result['id'])
         self.assertEqual(task['status'],'failed');self.assertIn(task['account'],[a['id'] for a in self.accounts])
-        self.assertIn('\u53ea\u6709\u6587\u5b57',task['last_error']);self.assertEqual(task['attempt'],1)
+        self.assertIn('只有文字',task['last_error']);self.assertEqual(task['attempt'],1)
         self.assertGreaterEqual(task['total_elapsed'],task['elapsed']);self.assertIn('queue_elapsed',task)
+
+    def test_video_request_timeout_matches_runtime_limit(self):
+        req = app.VideoRequest(prompt="long clip", timeout=1800)
+        self.assertEqual(req.timeout, 1800)
+        with self.assertRaises(app.ValidationError):
+            app.VideoRequest(prompt="too long", timeout=1801)
 
 if __name__=="__main__":unittest.main(verbosity=2)

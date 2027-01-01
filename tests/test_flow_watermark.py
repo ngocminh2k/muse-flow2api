@@ -10,10 +10,10 @@ from pathlib import Path
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 
-import flow_watermark as fw  # noqa: E402
+from muse2api import flow_watermark as fw  # noqa: E402
 
 
 def _stamp_sparkle(im: Image.Image) -> Image.Image:

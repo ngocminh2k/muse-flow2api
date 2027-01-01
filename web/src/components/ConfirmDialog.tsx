@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { Loader2 } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import {
@@ -19,7 +20,9 @@ export interface ConfirmState {
   confirmLabel: string
   cancelLabel: string
   destructive?: boolean
-  onConfirm: () => Promise<void> | void
+  secretLabel?: string
+  secretPlaceholder?: string
+  onConfirm: (secret?: string) => Promise<void> | void
 }
 
 export function ConfirmDialog({
@@ -30,12 +33,20 @@ export function ConfirmDialog({
   onClose: () => void
 }) {
   const [busy, setBusy] = useState(false)
+  const [secret, setSecret] = useState("")
+
+  useEffect(() => {
+    if (state) setSecret("")
+  }, [state])
+
+  const needsSecret = Boolean(state?.secretLabel)
 
   const handleConfirm = async () => {
     if (!state) return
+    if (needsSecret && !secret.trim()) return
     setBusy(true)
     try {
-      await state.onConfirm()
+      await state.onConfirm(needsSecret ? secret.trim() : undefined)
       onClose()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
@@ -53,6 +64,27 @@ export function ConfirmDialog({
             {state?.message}
           </DialogDescription>
         </DialogHeader>
+        {needsSecret && (
+          <div className="grid gap-1.5">
+            <Label htmlFor="confirm-secret-input">{state?.secretLabel}</Label>
+            <Input
+              id="confirm-secret-input"
+              type="password"
+              value={secret}
+              disabled={busy}
+              onChange={(e) => setSecret(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && secret.trim()) {
+                  e.preventDefault()
+                  void handleConfirm()
+                }
+              }}
+              placeholder={state?.secretPlaceholder}
+              autoComplete="current-password"
+              autoFocus
+            />
+          </div>
+        )}
         <DialogFooter>
           <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onClose}>
             {state?.cancelLabel}
@@ -61,9 +93,11 @@ export function ConfirmDialog({
             type="button"
             variant={state?.destructive ? "destructive" : "default"}
             size="sm"
-            disabled={busy}
+            disabled={busy || (needsSecret && !secret.trim())}
             onClick={() => void handleConfirm()}
+            data-testid="confirm-dialog-submit"
           >
+            {busy && <Loader2 className="size-3.5 animate-spin" />}
             {state?.confirmLabel}
           </Button>
         </DialogFooter>
@@ -78,6 +112,7 @@ export interface TextPromptState {
   initialValue?: string
   placeholder?: string
   multiline?: boolean
+  allowEmpty?: boolean
   submitLabel: string
   cancelLabel: string
   onSubmit: (value: string) => Promise<void> | void
@@ -99,7 +134,7 @@ export function TextPromptDialog({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!state || !value.trim()) return
+    if (!state || (!state.allowEmpty && !value.trim())) return
     setBusy(true)
     try {
       await state.onSubmit(value.trim())
@@ -144,7 +179,8 @@ export function TextPromptDialog({
             <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onClose}>
               {state?.cancelLabel}
             </Button>
-            <Button type="submit" size="sm" disabled={busy || !value.trim()}>
+            <Button type="submit" size="sm" disabled={busy || (!state?.allowEmpty && !value.trim())}>
+              {busy && <Loader2 className="size-3.5 animate-spin" />}
               {state?.submitLabel}
             </Button>
           </DialogFooter>

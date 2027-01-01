@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Download,
   FileText,
   Film,
   Image as ImageIcon,
+  Layers,
   Link2,
   Loader2,
   Music,
@@ -21,8 +24,10 @@ import {
   Video,
   Wand2,
   X,
+  XCircle,
 } from "lucide-react"
 import { toast } from "sonner"
+import { InfoHint } from "@/components/InfoHint"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -30,17 +35,26 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
+import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import type { ApiFn } from "@/lib/api"
-import { translateServerMessage, type TextKey } from "@/lib/i18n"
-import type { Lang, MediaItem } from "@/lib/types"
+import { formatPlaygroundErrorReport } from "@/lib/diagnostics"
+import { translate, translateServerMessage, type TextKey } from "@/lib/i18n"
+import { readPersisted, usePersistedState, writePersisted } from "@/lib/storage"
+import { pollTask, type PollResponse } from "@/lib/studioPoll"
+import type { Account, Lang, MediaItem } from "@/lib/types"
 import { cn, copyToClipboard, fmtBytes, fmtTime } from "@/lib/utils"
 
 interface PlaygroundTabProps {
   api: ApiFn
   lang: Lang
   media: MediaItem[]
+  accounts: Account[]
+  serverMaxConcurrency?: number
+  serverQueueTimeout?: number
+  serverVideoTimeout?: number
+  serverImageTimeout?: number
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
   onMediaCreated: () => Promise<void> | void
   onRefreshMedia: () => Promise<void> | void
@@ -53,6 +67,7 @@ type RefKind = "image" | "video" | "audio" | "document"
 type ResponseFormat = "url" | "b64_json"
 type OutputFormat = "auto" | "png" | "jpeg" | "webp"
 type ImageBackground = "auto" | "transparent" | "opaque"
+type StudioJobStatus = "waiting" | "queued" | "processing" | "completed" | "failed"
 
 interface RefItem {
   id: string
@@ -66,6 +81,7 @@ interface RefItem {
 interface StageItem {
   kind: StudioMode
   ok: boolean
+  taskId?: string
   url?: string
   elapsedSec?: string
   bytes?: number
@@ -76,27 +92,35 @@ interface StageItem {
   prompt?: string
 }
 
-interface PollResponse {
-  id?: string
-  status?: string
-  error?: string
+interface StudioJob {
+  id: string
+  seq: number
+  kind: StudioMode
+  prompt: string
+  status: StudioJobStatus
+  taskId?: string
+  accountId?: string
+  startedAt?: number
+  elapsedSec?: string
   url?: string
+  bytes?: number
+  error?: string
   profile?: string
-  data?: Array<{ url?: string; b64_json?: string; bytes?: number; profile?: string }>
-  result?: { url?: string; bytes?: number }
+  request?: Record<string, unknown>
+  raw?: unknown
 }
 
 const MAX_REFS = 10
 const MAX_REF_BYTES = 40 * 1024 * 1024
 const MAX_REF_TOTAL_BYTES = 100 * 1024 * 1024
-const FLOW_MAX_REFS = 4
-const FLOW_MAX_REF_BYTES = 40 * 1024 * 1024
-const FLOW_MAX_REF_TOTAL_BYTES = 100 * 1024 * 1024
+const MAX_STUDIO_PARALLEL = 20
+const MAX_BATCH_PROMPTS = 50
+const MAX_SESSION_JOBS = 30
+const IMAGE_429_RETRY_MS = 2500
+const MAX_IMAGE_429_RETRIES = 60
 
 const REF_ACCEPT =
   "image/*,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,audio/mpeg,audio/wav,audio/mp4,audio/ogg,audio/flac,audio/aac,.mp3,.wav,.m4a,.ogg,.flac,.aac,application/pdf,.pdf"
-const FLOW_REF_ACCEPT =
-  "image/*,.png,.jpg,.jpeg,.webp,.gif,.heic,.heif,.avif,video/mp4,video/quicktime,video/webm,video/3gpp,.mp4,.mov,.m4v,.webm,.3gp"
 
 const VIDEO_RATIOS = [
   { val: "16:9", box: "w-6 h-3.5" },
@@ -119,16 +143,21 @@ const DURATION_PRESETS = [5, 10, 15, 30] as const
 const VIDEO_MODELS = ["muse-video-2.0", "muse-video"] as const
 const IMAGE_MODELS = ["muse-image-2.0", "muse-image"] as const
 const VIDEO_RESOLUTIONS = ["auto", "720p", "1080p"] as const
+const FLOW_MAX_REFS = 4
+const FLOW_MAX_REF_BYTES = 40 * 1024 * 1024
+const FLOW_MAX_REF_TOTAL_BYTES = 100 * 1024 * 1024
+const FLOW_REF_ACCEPT =
+  "image/*,.png,.jpg,.jpeg,.webp,.gif,.heic,.heif,.avif,video/mp4,video/quicktime,video/webm,video/3gpp,.mp4,.mov,.m4v,.webm,.3gp"
 // flow-video limits mirror app._flow_video_options
-const FLOW_RATIOS = VIDEO_RATIOS.slice(0, 2) // 16:9, 9:16
+const FLOW_RATIOS = VIDEO_RATIOS.slice(0, 2)
 const FLOW_DURATION_PRESETS = [3, 5, 8, 10] as const
 const FLOW_RESOLUTIONS = ["360p", "720p"] as const
 
 function detectRefKindFromMimeOrName(mime: string, name: string): RefKind | null {
   const m = (mime || "").toLowerCase()
   const lower = (name || "").toLowerCase().split("?", 1)[0]
-  if (m.startsWith("image/") || /\.(png|jpe?g|webp|gif|heic|heif)$/.test(lower)) return "image"
-  if (m.startsWith("video/") || /\.(mp4|webm|mov|m4v)$/.test(lower)) return "video"
+  if (m.startsWith("image/") || /\.(png|jpe?g|webp|gif|heic|heif|avif)$/.test(lower)) return "image"
+  if (m.startsWith("video/") || /\.(mp4|webm|mov|m4v|3gp)$/.test(lower)) return "video"
   if (m.startsWith("audio/") || /\.(mp3|wav|m4a|ogg|flac|aac)$/.test(lower)) return "audio"
   if (m === "application/pdf" || lower.endsWith(".pdf")) return "document"
   return null
@@ -168,28 +197,28 @@ function summarizeJsonValue(val: unknown): unknown {
   return val
 }
 
-function useElapsedSeconds(startedAt: number | null): number {
-  const [sec, setSec] = useState(0)
-
-  useEffect(() => {
-    if (startedAt == null) {
-      setSec(0)
-      return
+function trimSessionJobs(list: StudioJob[]): StudioJob[] {
+  if (list.length <= MAX_SESSION_JOBS) return list
+  const out: StudioJob[] = []
+  let finishedKept = 0
+  const maxFinished = Math.max(8, MAX_SESSION_JOBS - list.filter((j) => j.status === "waiting" || j.status === "queued" || j.status === "processing").length)
+  for (const job of list) {
+    const active = job.status === "waiting" || job.status === "queued" || job.status === "processing"
+    if (active) {
+      out.push(job)
+    } else if (finishedKept < maxFinished) {
+      out.push(job)
+      finishedKept += 1
     }
-    const tick = () => setSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)))
-    tick()
-    const id = window.setInterval(tick, 250)
-    return () => window.clearInterval(id)
-  }, [startedAt])
-
-  return sec
+  }
+  return out
 }
 
 async function fetchMediaAsDataUrl(url: string): Promise<{ dataUrl: string; bytes: number; mime: string }> {
   const resp = await fetch(url, { credentials: "same-origin" })
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
   const blob = await resp.blob()
-  if (blob.size > MAX_REF_BYTES) throw new Error("Reference file exceeds 40 MB")
+  if (blob.size > MAX_REF_BYTES) throw new Error("STUDIO_REF_SIZE")
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result || ""))
@@ -199,52 +228,59 @@ async function fetchMediaAsDataUrl(url: string): Promise<{ dataUrl: string; byte
   return { dataUrl, bytes: blob.size, mime: blob.type }
 }
 
-async function pollTask(
-  api: ApiFn,
-  path: string,
-  intervalMs: number,
-  initial: PollResponse | null,
-  isMounted: () => boolean,
-  onPhase: (status: string) => void
-): Promise<PollResponse | null> {
-  const deadline = Date.now() + 15 * 60 * 1000
-  let failures = 0
-  let current = initial
-
-  while (Date.now() < deadline) {
-    if (!isMounted()) return null
-    if (current) {
-      if (current.status === "completed" || current.status === "succeeded") return current
-      if (current.status === "failed") throw new Error(current.error || "Failed")
-      onPhase(current.status || "processing")
-    }
-    await new Promise((res) => setTimeout(res, intervalMs))
-    if (!isMounted()) return null
-    try {
-      current = await api<PollResponse>(path)
-      failures = 0
-    } catch (err) {
-      if (++failures >= 6) throw err
-      current = null
-    }
-  }
-  throw new Error("Timeout")
-}
-
 export function PlaygroundTab({
   api,
   lang,
   media,
+  accounts,
+  serverMaxConcurrency,
+  serverQueueTimeout,
+  serverVideoTimeout,
+  serverImageTimeout,
   tr,
   onMediaCreated,
   onRefreshMedia,
 }: PlaygroundTabProps) {
-  const [mode, setMode] = useState<StudioMode>("video")
-  const [prompt, setPrompt] = useState(tr("play_default_vid"))
-  const [ratio, setRatio] = useState("16:9")
-  const [duration, setDuration] = useState("5")
-  const [videoMode, setVideoMode] = useState<VideoMode>("auto")
-  const [refs, setRefs] = useState<RefItem[]>([])
+  const [mode, setMode] = usePersistedState<StudioMode>(
+    "muse2api_studio_mode",
+    "video",
+    (v): v is StudioMode => v === "video" || v === "image"
+  )
+  const [prompt, setPrompt] = usePersistedState<string>(
+    "muse2api_studio_prompt",
+    () => tr("play_default_vid"),
+    (v): v is string => typeof v === "string"
+  )
+  const [ratio, setRatio] = usePersistedState<string>(
+    "muse2api_studio_ratio",
+    "16:9",
+    (v): v is string => typeof v === "string" && ["16:9", "9:16", "1:1", "21:9", "4:3", "3:4"].includes(v)
+  )
+  const [duration, setDuration] = usePersistedState<string>(
+    "muse2api_studio_duration",
+    "5",
+    (v): v is string => typeof v === "string"
+  )
+  const [videoMode, setVideoMode] = usePersistedState<VideoMode>(
+    "muse2api_studio_vmode",
+    "auto",
+    (v): v is VideoMode => v === "auto" || v === "edit" || v === "extend"
+  )
+  const [refs, setRefs] = useState<RefItem[]>(() =>
+    readPersisted<RefItem[]>(
+      "muse2api_studio_remote_refs",
+      [],
+      (v): v is RefItem[] =>
+        Array.isArray(v) &&
+        v.every(
+          (it) =>
+            Boolean(it) &&
+            typeof it === "object" &&
+            typeof (it as RefItem).url === "string" &&
+            /^https?:\/\//i.test((it as RefItem).url)
+        )
+    )
+  )
   const [dragActive, setDragActive] = useState(false)
 
   // Remote URL input toggle
@@ -252,16 +288,44 @@ export function PlaygroundTab({
   const [urlInput, setUrlInput] = useState("")
   const [urlKind, setUrlKind] = useState<RefKind>("image")
 
-  // Advanced API options (collapsed by default)
-  const [advOpen, setAdvOpen] = useState(false)
-  const [videoModel, setVideoModel] = useState<string>("muse-video-2.0")
-  const [imageModel, setImageModel] = useState<string>("muse-image-2.0")
-  const [resolution, setResolution] = useState<string>("auto")
-  const [responseFormat, setResponseFormat] = useState<ResponseFormat>("url")
+  // Advanced API options (persisted across reloads)
+  const [advOpen, setAdvOpen] = usePersistedState<boolean>(
+    "muse2api_studio_adv_open",
+    false,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [videoModel, setVideoModel] = usePersistedState<string>(
+    "muse2api_studio_vid_model",
+    "muse-video-2.0",
+    (v): v is string => typeof v === "string"
+  )
+  const [imageModel, setImageModel] = usePersistedState<string>(
+    "muse2api_studio_img_model",
+    "muse-image-2.0",
+    (v): v is string => typeof v === "string"
+  )
+  const [resolution, setResolution] = usePersistedState<string>(
+    "muse2api_studio_resolution",
+    "auto",
+    (v): v is string => typeof v === "string"
+  )
+  const [responseFormat, setResponseFormat] = usePersistedState<ResponseFormat>(
+    "muse2api_studio_resp_fmt",
+    "url",
+    (v): v is ResponseFormat => v === "url" || v === "b64_json"
+  )
+  const [timeoutSec, setTimeoutSec] = usePersistedState<string>(
+    "muse2api_studio_timeout",
+    "",
+    (v): v is string => typeof v === "string"
+  )
+  const [extraText, setExtraText] = usePersistedState<string>(
+    "muse2api_studio_extra",
+    "",
+    (v): v is string => typeof v === "string"
+  )
   const [outputFormat, setOutputFormat] = useState<OutputFormat>("auto")
   const [imageBg, setImageBg] = useState<ImageBackground>("auto")
-  const [timeoutSec, setTimeoutSec] = useState("")
-  const [extraText, setExtraText] = useState("")
   const [engine, setEngine] = useState<Engine>("muse")
   // flow-video keeps its own options so the Muse values stay untouched.
   const [flow, setFlow] = useState({ ratio: "16:9", duration: "5", resolution: "360p" })
@@ -272,6 +336,7 @@ export function PlaygroundTab({
   const curResolution = isFlowVideo ? flow.resolution : resolution
   const [flowProfile, setFlowProfile] = useState("auto")
   const [flowProfiles, setFlowProfiles] = useState<string[]>([])
+  const [flowError, setFlowError] = useState("")
   const [minDur, maxDur] = isFlowVideo ? [3, 10] : [4, 30]
   const curMaxRefs = isFlow ? FLOW_MAX_REFS : MAX_REFS
   const curMaxRefBytes = isFlow ? FLOW_MAX_REF_BYTES : MAX_REF_BYTES
@@ -292,25 +357,6 @@ export function PlaygroundTab({
     }
     setEngine(v)
   }
-
-  const [busy, setBusy] = useState(false)
-  const [startedAt, setStartedAt] = useState<number | null>(null)
-  const [phase, setPhase] = useState("")
-  const [stage, setStage] = useState<StageItem | null>(null)
-  const [rawOpen, setRawOpen] = useState(false)
-
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
-  const mountedRef = useRef(true)
-  const elapsed = useElapsedSeconds(startedAt)
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
-
-  const [flowError, setFlowError] = useState("")
 
   // Asked again on open, on window focus and when the dropdown opens: the list is live.
   const loadFlowProfiles = useCallback(() => {
@@ -333,6 +379,153 @@ export function PlaygroundTab({
     window.addEventListener("focus", loadFlowProfiles)
     return () => window.removeEventListener("focus", loadFlowProfiles)
   }, [loadFlowProfiles])
+
+  const [parallelLimit, setParallelLimit] = usePersistedState<number>(
+    "muse2api_studio_parallel",
+    3,
+    (v): v is number =>
+      typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= MAX_STUDIO_PARALLEL
+  )
+  const [parallelInput, setParallelInput] = useState(String(parallelLimit))
+  const [batchLines, setBatchLines] = usePersistedState<boolean>(
+    "muse2api_studio_batch_lines",
+    false,
+    (v): v is boolean => typeof v === "boolean"
+  )
+
+  useEffect(() => {
+    setParallelInput(String(parallelLimit))
+  }, [parallelLimit])
+
+  useEffect(() => {
+    const remoteOnly = refs.filter((r) => /^https?:\/\//i.test(r.url))
+    writePersisted("muse2api_studio_remote_refs", remoteOnly)
+  }, [refs])
+
+  useEffect(() => {
+    const defaults = [
+      translate("vi", "play_default_vid"),
+      translate("en", "play_default_vid"),
+      translate("vi", "play_default_img"),
+      translate("en", "play_default_img"),
+    ]
+    if (defaults.includes(prompt)) {
+      const target = tr(mode === "image" ? "play_default_img" : "play_default_vid")
+      if (prompt !== target) setPrompt(target)
+    }
+  }, [lang, mode, prompt, setPrompt, tr])
+
+  const [jobs, setJobs] = useState<StudioJob[]>([])
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
+  const [previewStage, setPreviewStage] = useState<StageItem | null>(null)
+  const [rawOpen, setRawOpen] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const mountedRef = useRef(true)
+  const jobsRef = useRef<StudioJob[]>([])
+  const pendingPayloadsRef = useRef<Map<string, { payload: Record<string, unknown>; retries: number }>>(
+    new Map()
+  )
+  const inFlightIdsRef = useRef<Set<string>>(new Set())
+  const retryTimerRef = useRef<number | null>(null)
+  const backoffUntilRef = useRef<number>(0)
+  const jobSeqRef = useRef(0)
+  const selectedJobIdRef = useRef<string | null>(null)
+  const langRef = useRef(lang)
+  const onMediaCreatedRef = useRef(onMediaCreated)
+  const effectiveParallelRef = useRef(parallelLimit)
+  const serverTimeoutsRef = useRef({ queue: 3600, video: 600, image: 240 })
+
+  selectedJobIdRef.current = selectedJobId
+  langRef.current = lang
+  onMediaCreatedRef.current = onMediaCreated
+  serverTimeoutsRef.current = {
+    queue: typeof serverQueueTimeout === "number" && serverQueueTimeout >= 0 ? serverQueueTimeout : 3600,
+    video: typeof serverVideoTimeout === "number" && serverVideoTimeout > 0 ? serverVideoTimeout : 600,
+    image: typeof serverImageTimeout === "number" && serverImageTimeout > 0 ? serverImageTimeout : 240,
+  }
+
+  const effectiveParallel = useMemo(() => {
+    if (typeof serverMaxConcurrency === "number" && serverMaxConcurrency > 0) {
+      return Math.max(1, Math.min(parallelLimit, serverMaxConcurrency))
+    }
+    return parallelLimit
+  }, [parallelLimit, serverMaxConcurrency])
+  effectiveParallelRef.current = effectiveParallel
+
+  const readyAccounts = useMemo(() => {
+    let count = 0
+    if (mode === "video") {
+      for (const a of accounts) {
+        if (
+          a.enabled &&
+          a.ok !== false &&
+          a.essential_ok !== false &&
+          (a.cookie_count ?? 1) > 0 &&
+          a.video_enabled !== false &&
+          (a.video_cooldown_left || 0) <= 0
+        ) {
+          count += 1
+        }
+      }
+      return count
+    }
+    for (const a of accounts) {
+      if (a.enabled && a.ok !== false && a.essential_ok !== false && (a.cookie_count ?? 1) > 0) {
+        count += 1
+      }
+    }
+    return count
+  }, [accounts, mode])
+
+  const accountLabels = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const a of accounts) {
+      if (a.id) map.set(a.id, a.label || a.id)
+    }
+    return map
+  }, [accounts])
+
+  const promptItems = useMemo(() => {
+    if (!batchLines) {
+      const single = prompt.trim()
+      return single ? [single] : []
+    }
+    return prompt
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+  }, [prompt, batchLines])
+
+  const hasActiveJobs = useMemo(
+    () => jobs.some((j) => j.status === "queued" || j.status === "processing"),
+    [jobs]
+  )
+
+  useEffect(() => {
+    if (!hasActiveJobs) return
+    setNowMs(Date.now())
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [hasActiveJobs])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current)
+        retryTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const setJobsSync = useCallback((updater: (prev: StudioJob[]) => StudioJob[]) => {
+    const next = updater(jobsRef.current)
+    jobsRef.current = next
+    setJobs(next)
+  }, [])
 
   // Compute per-kind indices (@Image1, @Video1, @Audio1) matching backend _reference_legend order.
   const taggedRefs = useMemo(() => {
@@ -365,18 +558,16 @@ export function PlaygroundTab({
   const activeAdvCount = useMemo(() => {
     let n = 0
     if (mode === "video") {
-      if (!isFlow && videoModel !== "muse-video-2.0") n += 1
-      if (!isFlow && resolution !== "auto") n += 1
+      if (videoModel !== "muse-video-2.0") n += 1
+      if (resolution !== "auto") n += 1
     } else {
-      if (!isFlow && imageModel !== "muse-image-2.0") n += 1
+      if (imageModel !== "muse-image-2.0") n += 1
       if (responseFormat !== "url") n += 1
-      if (outputFormat !== "auto") n += 1
-      if (imageBg !== "auto") n += 1
     }
     if (timeoutSec.trim()) n += 1
-    if (!isFlow && extraText.trim()) n += 1
+    if (extraText.trim()) n += 1
     return n
-  }, [mode, videoModel, imageModel, isFlow, resolution, responseFormat, outputFormat, imageBg, timeoutSec, extraText])
+  }, [mode, videoModel, imageModel, resolution, responseFormat, timeoutSec, extraText])
 
   const switchMode = (next: StudioMode) => {
     setMode(next)
@@ -388,6 +579,10 @@ export function PlaygroundTab({
       setPrompt(defVid)
     }
     if (next === "image" && ratio === "21:9") setRatio("16:9")
+    if (next === "image" && timeoutSec.trim()) {
+      const n = Number(timeoutSec)
+      if (Number.isFinite(n) && n > 600) setTimeoutSec("600")
+    }
   }
 
   const readFiles = (files: FileList | null) => {
@@ -455,7 +650,7 @@ export function PlaygroundTab({
   const handleAddRemoteUrl = () => {
     const clean = urlInput.trim()
     if (!clean) return
-    if (!/^https?:\/\/\S+/i.test(clean)) {
+    if (!/^https?:\/\/\S+$/i.test(clean)) {
       toast.error(tr("studio_url_invalid"))
       return
     }
@@ -512,12 +707,15 @@ export function PlaygroundTab({
         },
       ])
       setMode(targetMode)
-      // Flow supports both reference images and reference videos in image & video modes.
-      if (targetMode === "video" && nextVideoMode) {
-        setVideoMode(nextVideoMode)
+      if (targetMode === "video") {
+        setVideoMode(nextVideoMode ?? "auto")
       }
       if (targetMode === "image" && ratio === "21:9") {
         setRatio("16:9")
+      }
+      if (targetMode === "image" && timeoutSec.trim()) {
+        const n = Number(timeoutSec)
+        if (Number.isFinite(n) && n > 600) setTimeoutSec("600")
       }
       if (refKind === "video" && targetMode === "video") {
         setPrompt((prev) => (prev.includes("@Video1") ? prev : `@Video1 ${prev.trim()}`.trim()))
@@ -538,104 +736,143 @@ export function PlaygroundTab({
       }
       window.scrollTo({ top: 0, behavior: "smooth" })
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Error")
+      const msg = err instanceof Error ? err.message : "Error"
+      toast.error(msg === "STUDIO_REF_SIZE" ? tr("studio_toast_ref_size") : msg)
     }
   }
 
-  const formatWait = (ph: string, sec: number) =>
-    ph === "queued" || ph === "pending"
+  const formatWait = (ph: string, sec: number) => {
+    if (ph === "waiting") return tr("studio_job_waiting_slot")
+    return ph === "queued" || ph === "pending"
       ? `${tr("status_queued")} (${sec}s)...`
       : tr("play_waiting", { s: sec })
+  }
 
-  const handleGenerate = async (e?: React.FormEvent) => {
-    e?.preventDefault()
-    const cleanPrompt = prompt.trim()
-    if (!cleanPrompt || busy) return
+  const runJobRef = useRef<
+    (job: StudioJob, payload: Record<string, unknown>, retries: number) => Promise<void>
+  >(async () => {})
 
+  const drainQueue = useCallback(() => {
+    if (!mountedRef.current) return
+    const cap = effectiveParallelRef.current
+    if (inFlightIdsRef.current.size >= cap) return
+
+    const waitMs = backoffUntilRef.current - Date.now()
+    if (waitMs > 0) {
+      if (retryTimerRef.current === null) {
+        retryTimerRef.current = window.setTimeout(() => {
+          retryTimerRef.current = null
+          drainQueue()
+        }, waitMs)
+      }
+      return
+    }
+
+    const waiting = jobsRef.current
+      .filter((j) => j.status === "waiting" && !inFlightIdsRef.current.has(j.id))
+      .sort((a, b) => a.seq - b.seq)
+
+    if (!waiting.length) return
+
+    const toLaunch: Array<{ job: StudioJob; payload: Record<string, unknown>; retries: number }> = []
+    const launchedIds = new Set<string>()
+    const startedAtMap = new Map<string, number>()
+
+    for (const job of waiting) {
+      if (inFlightIdsRef.current.size >= cap) break
+      const entry = pendingPayloadsRef.current.get(job.id)
+      pendingPayloadsRef.current.delete(job.id)
+      if (!entry) continue
+      inFlightIdsRef.current.add(job.id)
+      launchedIds.add(job.id)
+      startedAtMap.set(job.id, Date.now())
+      toLaunch.push({ job, payload: entry.payload, retries: entry.retries })
+    }
+
+    if (!toLaunch.length) return
+
+    setJobsSync((prev) =>
+      prev.map((j) =>
+        launchedIds.has(j.id)
+          ? { ...j, status: "queued", startedAt: startedAtMap.get(j.id) ?? Date.now() }
+          : j
+      )
+    )
+
+    for (const item of toLaunch) {
+      void runJobRef.current(item.job, item.payload, item.retries)
+    }
+  }, [setJobsSync])
+
+  runJobRef.current = async (job: StudioJob, payload: Record<string, unknown>, retries: number) => {
     const t0 = Date.now()
-    const runMode = mode
-    const sentRefs = isFlow
-      ? refs.filter((r) => r.kind === "image" || r.kind === "video").slice(0, FLOW_MAX_REFS)
-      : refs
-    const imagesPayload = sentRefs.filter((r) => r.kind === "image").map((r) => ({ url: r.url }))
-    const videosPayload = sentRefs.filter((r) => r.kind === "video").map((r) => ({ url: r.url }))
-    const audiosPayload = isFlow ? [] : sentRefs.filter((r) => r.kind === "audio").map((r) => ({ url: r.url }))
-    const filesPayload = isFlow ? [] : sentRefs.filter((r) => r.kind === "document").map((r) => ({ url: r.url }))
+    const runMode = job.kind
+    let taskCreated = false
+    const updateFromPoll = (res: PollResponse) => {
+      if (!mountedRef.current) return
+      const ph = res.status || "processing"
+      const nextStatus: StudioJobStatus =
+        ph === "queued" || ph === "pending" ? "queued" : "processing"
+      setJobsSync((prev) =>
+        prev.map((j) =>
+          j.id === job.id && (j.status === "queued" || j.status === "processing")
+            ? {
+                ...j,
+                status: nextStatus,
+                taskId: res.id || j.taskId,
+                accountId: res.account || j.accountId,
+              }
+            : j
+        )
+      )
+    }
 
-    const parsedTimeout = timeoutSec.trim()
-      ? Math.max(10, Math.min(600, Math.round(Number(timeoutSec))))
-      : null
-    const cleanExtra = isFlow ? "" : extraText.trim()
+    const reqTimeout = typeof payload.timeout === "number" && payload.timeout > 0 ? payload.timeout : null
+    const timeouts = serverTimeoutsRef.current
+    const execTimeoutSec = reqTimeout ?? (runMode === "video" ? timeouts.video : timeouts.image)
 
-    setBusy(true)
-    setStartedAt(t0)
-    setPhase("processing")
-    setStage(null)
-    setRawOpen(false)
-
-    let requestBody: Record<string, unknown> = {}
     try {
       let finalRes: PollResponse | null
       if (runMode === "image") {
-        requestBody = {
-          model: isFlow ? "flow-image" : imageModel,
-          prompt: cleanPrompt,
-          size: ratio,
-          response_format: responseFormat,
-        }
-        if (outputFormat !== "auto") requestBody.output_format = outputFormat
-        if (imageBg !== "auto") requestBody.background = imageBg
-        if (imagesPayload.length) requestBody.images = imagesPayload
-        if (videosPayload.length) requestBody.videos = videosPayload
-        if (audiosPayload.length) requestBody.audios = audiosPayload
-        if (filesPayload.length) requestBody.files = filesPayload
-        if (parsedTimeout && !Number.isNaN(parsedTimeout)) requestBody.timeout = parsedTimeout
-        if (cleanExtra) requestBody.extra = cleanExtra
-        if (isFlow && flowProfile !== "auto") requestBody.profile = flowProfile
-
-        if (isFlow) {
-          // The task queue refuses flow-image; only the synchronous endpoint serves it.
-          finalRes = await api<PollResponse>("/v1/images/generations", { method: "POST", body: requestBody })
-        } else {
-          const created = await api<PollResponse>("/v1/images/tasks", { method: "POST", body: requestBody })
-          if (!created.id) throw new Error("Missing image task ID")
-          finalRes = await pollTask(
-            api,
-            `/v1/images/tasks/${encodeURIComponent(created.id)}`,
-            3000,
-            created,
-            () => mountedRef.current,
-            setPhase
-          )
-        }
-      } else {
-        const parsedDur = Math.max(minDur, Math.min(maxDur, Math.round(Number(curDuration) || 5)))
-        requestBody = {
-          model: isFlow ? "flow-video" : videoModel,
-          prompt: cleanPrompt,
-          duration: parsedDur,
-          size: curRatio,
-        }
-        if (!isFlow && videoMode !== "auto") requestBody.video_mode = videoMode
-        if (curResolution !== "auto") requestBody.resolution = curResolution
-        if (isFlow && flowProfile !== "auto") requestBody.profile = flowProfile
-        if (imagesPayload.length) requestBody.images = imagesPayload
-        if (videosPayload.length) requestBody.videos = videosPayload
-        if (audiosPayload.length) requestBody.audios = audiosPayload
-        if (filesPayload.length) requestBody.files = filesPayload
-        if (parsedTimeout && !Number.isNaN(parsedTimeout)) requestBody.timeout = parsedTimeout
-        if (cleanExtra) requestBody.extra = cleanExtra
-
-        const created = await api<{ id?: string }>("/v1/videos", { method: "POST", body: requestBody })
-        if (!created.id) throw new Error("Missing video task ID")
-        finalRes = await pollTask(
-          api,
-          `/v1/videos/${encodeURIComponent(created.id)}`,
-          4000,
-          null,
-          () => mountedRef.current,
-          setPhase
+        const created = await api<PollResponse>("/v1/images/tasks", {
+          method: "POST",
+          body: payload,
+        })
+        if (!created.id) throw new Error("Missing image task ID")
+        taskCreated = true
+        setJobsSync((prev) =>
+          prev.map((j) => (j.id === job.id ? { ...j, taskId: created.id } : j))
         )
+        finalRes = await pollTask({
+          api,
+          path: `/v1/images/tasks/${encodeURIComponent(created.id)}`,
+          intervalMs: 3000,
+          initial: created,
+          queueTimeoutSec: timeouts.queue,
+          execTimeoutSec,
+          isMounted: () => mountedRef.current,
+          onUpdate: updateFromPoll,
+        })
+      } else {
+        const created = await api<{ id?: string }>("/v1/videos", {
+          method: "POST",
+          body: payload,
+        })
+        if (!created.id) throw new Error("Missing video task ID")
+        taskCreated = true
+        setJobsSync((prev) =>
+          prev.map((j) => (j.id === job.id ? { ...j, taskId: created.id } : j))
+        )
+        finalRes = await pollTask({
+          api,
+          path: `/v1/videos/${encodeURIComponent(created.id)}`,
+          intervalMs: 4000,
+          initial: null,
+          queueTimeoutSec: timeouts.queue,
+          execTimeoutSec,
+          isMounted: () => mountedRef.current,
+          onUpdate: updateFromPoll,
+        })
       }
 
       if (!finalRes || !mountedRef.current) return
@@ -644,45 +881,301 @@ export function PlaygroundTab({
       const resolvedUrl =
         runMode === "image"
           ? imgItem?.url || (imgItem?.b64_json ? b64ToImageDataUrl(imgItem.b64_json) : finalRes.url)
-          : vidItem?.url || finalRes.url
-      setStage({
-        kind: runMode,
-        ok: true,
-        url: resolvedUrl,
-        bytes: runMode === "image" ? imgItem?.bytes : vidItem?.bytes,
-        elapsedSec: ((Date.now() - t0) / 1000).toFixed(1),
-        request: requestBody,
-        raw: finalRes,
-        profile: finalRes.profile ?? imgItem?.profile,
-        prompt: cleanPrompt,
-      })
-      void onMediaCreated()
+          : vidItem?.url || finalRes.video?.url || finalRes.url
+      if (!resolvedUrl) throw new Error("STUDIO_MISSING_MEDIA_URL")
+      const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1)
+      const bytes = runMode === "image" ? imgItem?.bytes : vidItem?.bytes
+      const summarizedRaw = summarizeJsonValue(finalRes)
+
+      setJobsSync((prev) =>
+        prev.map((j) =>
+          j.id === job.id
+            ? {
+                ...j,
+                status: "completed",
+                taskId: finalRes.id || j.taskId,
+                accountId: finalRes.account || j.accountId,
+                url: resolvedUrl,
+                bytes,
+                elapsedSec,
+                profile: finalRes.profile ?? imgItem?.profile,
+                raw: summarizedRaw,
+              }
+            : j
+        )
+      )
+      if (selectedJobIdRef.current !== job.id) {
+        toast.success(
+          translate(langRef.current, "studio_toast_job_done", {
+            kind: translate(langRef.current, runMode === "video" ? "kind_video" : "kind_image"),
+            s: elapsedSec,
+          })
+        )
+      }
+      void onMediaCreatedRef.current()
     } catch (err) {
       if (!mountedRef.current) return
+      const errStatus = (err as { status?: number })?.status
+      if (runMode === "image" && !taskCreated && errStatus === 429 && retries < MAX_IMAGE_429_RETRIES) {
+        if (jobsRef.current.some((j) => j.id === job.id)) {
+          pendingPayloadsRef.current.set(job.id, { payload, retries: retries + 1 })
+          setJobsSync((prev) =>
+            prev.map((j) =>
+              j.id === job.id ? { ...j, status: "waiting", startedAt: undefined } : j
+            )
+          )
+          backoffUntilRef.current = Date.now() + IMAGE_429_RETRY_MS
+        }
+        return
+      }
       const rawMsg = err instanceof Error ? err.message : "Error"
-      const msg = translateServerMessage(rawMsg, lang) || rawMsg
-      setStage({ kind: runMode, ok: false, error: msg, request: requestBody, prompt: cleanPrompt })
+      const msg =
+        rawMsg === "STUDIO_POLL_TIMEOUT"
+          ? translate(langRef.current, "studio_poll_timeout")
+          : rawMsg === "STUDIO_MISSING_MEDIA_URL"
+            ? translate(langRef.current, "studio_missing_media_url")
+            : translateServerMessage(rawMsg, langRef.current) || rawMsg
+      const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1)
+      setJobsSync((prev) =>
+        prev.map((j) =>
+          j.id === job.id
+            ? {
+                ...j,
+                status: "failed",
+                error: msg,
+                elapsedSec,
+              }
+            : j
+        )
+      )
       toast.error(msg)
     } finally {
+      inFlightIdsRef.current.delete(job.id)
       if (mountedRef.current) {
-        setBusy(false)
-        setStartedAt(null)
-        setPhase("")
+        drainQueue()
       }
     }
   }
 
+  useEffect(() => {
+    drainQueue()
+  }, [effectiveParallel, drainQueue])
+
+  const handleGenerate = (e?: React.FormEvent) => {
+    e?.preventDefault()
+    if (!promptItems.length) return
+    if (promptItems.length > MAX_BATCH_PROMPTS) {
+      toast.error(tr("studio_toast_batch_limit", { n: MAX_BATCH_PROMPTS }))
+      return
+    }
+
+    const runMode = mode
+    const imagesPayload = refs.filter((r) => r.kind === "image").map((r) => ({ url: r.url }))
+    const videosPayload = refs.filter((r) => r.kind === "video").map((r) => ({ url: r.url }))
+    const audiosPayload = isFlow ? [] : refs.filter((r) => r.kind === "audio").map((r) => ({ url: r.url }))
+    const filesPayload = isFlow ? [] : refs.filter((r) => r.kind === "document").map((r) => ({ url: r.url }))
+
+    const maxTimeout = runMode === "video" ? 1800 : 600
+    const parsedTimeout = timeoutSec.trim()
+      ? Math.max(10, Math.min(maxTimeout, Math.round(Number(timeoutSec))))
+      : null
+    const cleanExtra = isFlow ? "" : extraText.trim()
+    const parsedDur = Math.max(minDur, Math.min(maxDur, Math.round(Number(curDuration) || 5)))
+    const now = Date.now()
+
+    const newJobs: StudioJob[] = promptItems.map((itemPrompt) => {
+      const seq = ++jobSeqRef.current
+      const id = `job-${now}-${seq}`
+      let requestBody: Record<string, unknown>
+      if (runMode === "image") {
+        requestBody = {
+          model: isFlow ? "flow-image" : imageModel,
+          prompt: itemPrompt,
+          size: ratio,
+          response_format: responseFormat,
+        }
+        if (outputFormat !== "auto") requestBody.output_format = outputFormat
+        if (imageBg !== "auto") requestBody.background = imageBg
+      } else {
+        requestBody = {
+          model: isFlow ? "flow-video" : videoModel,
+          prompt: itemPrompt,
+          duration: parsedDur,
+          size: curRatio,
+        }
+        if (!isFlow && videoMode !== "auto" && videosPayload.length > 0) requestBody.video_mode = videoMode
+        if (curResolution !== "auto") requestBody.resolution = curResolution
+      }
+      if (isFlow && flowProfile !== "auto") requestBody.profile = flowProfile
+      if (imagesPayload.length) requestBody.images = imagesPayload
+      if (videosPayload.length) requestBody.videos = videosPayload
+      if (audiosPayload.length) requestBody.audios = audiosPayload
+      if (filesPayload.length) requestBody.files = filesPayload
+      if (parsedTimeout && !Number.isNaN(parsedTimeout)) requestBody.timeout = parsedTimeout
+      if (cleanExtra) requestBody.extra = cleanExtra
+
+      pendingPayloadsRef.current.set(id, { payload: requestBody, retries: 0 })
+      return {
+        id,
+        seq,
+        kind: runMode,
+        prompt: itemPrompt,
+        status: "waiting",
+        request: summarizeJsonValue(requestBody) as Record<string, unknown>,
+      }
+    })
+
+    // Place the new batch at the top in submission order, matching FIFO execution via seq.
+    setJobsSync((prev) => trimSessionJobs([...newJobs, ...prev]))
+    setPreviewStage(null)
+    setSelectedJobId(newJobs[0].id)
+    setRawOpen(false)
+    drainQueue()
+
+    if (newJobs.length > 1) {
+      toast.info(tr("studio_toast_queued_many", { n: newJobs.length }))
+    }
+  }
+
+  const handleRemoveJob = (jobId: string) => {
+    if (inFlightIdsRef.current.has(jobId)) return
+    pendingPayloadsRef.current.delete(jobId)
+    let fallbackId: string | null = null
+    setJobsSync((prev) => {
+      const next = prev.filter((j) => j.id !== jobId)
+      if (selectedJobIdRef.current === jobId) {
+        fallbackId = next[0]?.id ?? null
+      }
+      return next
+    })
+    if (selectedJobIdRef.current === jobId) {
+      setSelectedJobId(fallbackId)
+    }
+  }
+
+  const handleClearFinished = () => {
+    let keepSelected = true
+    let fallbackId: string | null = null
+    setJobsSync((prev) => {
+      const next = prev.filter(
+        (j) => j.status === "waiting" || j.status === "queued" || j.status === "processing"
+      )
+      if (selectedJobIdRef.current && !next.some((j) => j.id === selectedJobIdRef.current)) {
+        keepSelected = false
+        fallbackId = next[0]?.id ?? null
+      }
+      return next
+    })
+    if (!keepSelected) {
+      setSelectedJobId(fallbackId)
+    }
+  }
+
+  const selectedJob = useMemo(
+    () => (selectedJobId ? jobs.find((j) => j.id === selectedJobId) ?? null : null),
+    [jobs, selectedJobId]
+  )
+
+  const runningCount = useMemo(
+    () => jobs.filter((j) => j.status === "queued" || j.status === "processing").length,
+    [jobs]
+  )
+  const waitingCount = useMemo(() => jobs.filter((j) => j.status === "waiting").length, [jobs])
+  const finishedCount = useMemo(
+    () => jobs.filter((j) => j.status === "completed" || j.status === "failed").length,
+    [jobs]
+  )
+
+  const stageBusy =
+    !previewStage &&
+    Boolean(
+      selectedJob &&
+        (selectedJob.status === "waiting" ||
+          selectedJob.status === "queued" ||
+          selectedJob.status === "processing")
+    )
+
+  const stagePhase = !previewStage && selectedJob ? selectedJob.status : ""
+  const stageElapsed =
+    !previewStage && selectedJob && selectedJob.startedAt
+      ? Math.max(0, Math.floor((nowMs - selectedJob.startedAt) / 1000))
+      : 0
+
+  const stage: StageItem | null = useMemo(() => {
+    if (previewStage) return previewStage
+    if (!selectedJob) return null
+    if (selectedJob.status === "completed") {
+      return {
+        kind: selectedJob.kind,
+        ok: true,
+        taskId: selectedJob.taskId,
+        url: selectedJob.url,
+        elapsedSec: selectedJob.elapsedSec,
+        bytes: selectedJob.bytes,
+        profile: selectedJob.profile,
+        request: selectedJob.request,
+        raw: selectedJob.raw,
+        prompt: selectedJob.prompt,
+      }
+    }
+    if (selectedJob.status === "failed") {
+      return {
+        kind: selectedJob.kind,
+        ok: false,
+        taskId: selectedJob.taskId,
+        error: selectedJob.error,
+        elapsedSec: selectedJob.elapsedSec,
+        request: selectedJob.request,
+        prompt: selectedJob.prompt,
+      }
+    }
+    return null
+  }, [previewStage, selectedJob])
+
+  const stageJsonText = useMemo(() => {
+    if (!rawOpen || (!stage?.raw && !stage?.request)) return ""
+    return JSON.stringify(
+      stage.raw ? { request: stage.request, response: stage.raw } : { request: stage.request },
+      null,
+      2
+    )
+  }, [rawOpen, stage])
+
   const ratios = isFlowVideo ? FLOW_RATIOS : mode === "video" ? VIDEO_RATIOS : IMAGE_RATIOS
   const recentItems = media.slice(0, 8)
   const durationNum = Math.max(minDur, Math.min(maxDur, Math.round(Number(curDuration) || 5)))
+  const maxTimeoutSec = mode === "video" ? 1800 : 600
+  const activeAccountId = !previewStage ? selectedJob?.accountId : undefined
+  const activeAccountLabel = activeAccountId ? accountLabels.get(activeAccountId) || activeAccountId : ""
+
+  const poolVideoLeftSec = useMemo(() => {
+    let cap = 120
+    try {
+      const saved = Number(localStorage.getItem("muse2api_pool_video_limit_7d_sec"))
+      if (Number.isInteger(saved) && saved >= 10 && saved <= 3600) cap = saved
+    } catch {
+      // Ignore storage errors
+    }
+    let avail = 0
+    for (const a of accounts) {
+      if (!a.enabled || a.video_enabled === false) continue
+      if (a.ok === false || a.essential_ok === false || (a.cookie_count ?? 1) <= 0) continue
+      if ((a.video_cooldown_left || 0) > 0) continue
+      const used = typeof a.video_7d_sec === "number" ? Math.max(0, a.video_7d_sec) : Math.max(0, (a.video_7d_count ?? 0) * 5)
+      avail += Math.max(0, cap - used)
+    }
+    return avail
+  }, [accounts])
+
+  const showParallelRow = batchLines || advOpen || jobs.length > 0
 
   return (
-    <div className="space-y-4" data-testid="studio-workspace">
-      <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-[400px_minmax(0,1fr)]">
+    <div className="space-y-4" data-testid="studio-workspace" data-studio-mode={mode}>
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[400px_minmax(0,1fr)]">
         {/* Left Studio Control Deck */}
         <Card className="flex flex-col">
           <CardContent className="flex-1">
-            <form onSubmit={(e) => void handleGenerate(e)} className="space-y-4">
+            <form onSubmit={handleGenerate} className="space-y-4">
               <Tabs
                 value={mode}
                 onValueChange={(v) => switchMode(v as StudioMode)}
@@ -714,25 +1207,51 @@ export function PlaygroundTab({
               </Tabs>
 
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <Label htmlFor="studio-prompt">{tr("label_prompt")}</Label>
-                  <span className="font-mono text-[10px] text-muted-foreground">
-                    {mode === "video" ? "POST /v1/videos" : isFlow ? "POST /v1/images/generations" : "POST /v1/images/tasks"}
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Label htmlFor="studio-prompt">{tr("label_prompt")}</Label>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer select-none">
+                      <Switch
+                        checked={batchLines}
+                        onCheckedChange={setBatchLines}
+                        data-testid="studio-batch-toggle"
+                        aria-label={tr("studio_batch_lines_label")}
+                        className="scale-75 origin-left"
+                      />
+                      <span>{tr("studio_batch_lines_label")}</span>
+                    </label>
+                  </div>
+                  {mode === "video" && accounts.length > 0 && (
+                    <span
+                      data-testid="studio-video-pool-left"
+                      className="font-mono text-[10px] text-muted-foreground tabular-nums"
+                    >
+                      {tr("studio_pool_video_left", { s: poolVideoLeftSec.toLocaleString() })}
+                    </span>
+                  )}
                 </div>
                 <Textarea
                   id="studio-prompt"
-                  rows={4}
+                  rows={batchLines ? 5 : 4}
                   value={prompt}
+                  placeholder={batchLines ? tr("studio_batch_placeholder") : undefined}
                   onChange={(e) => setPrompt(e.target.value)}
                   onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !busy) {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && promptItems.length > 0) {
                       e.preventDefault()
-                      void handleGenerate()
+                      handleGenerate()
                     }
                   }}
-                  className="resize-none text-xs leading-relaxed"
+                  className="max-h-56 overflow-y-auto resize-none text-xs leading-relaxed"
                 />
+                {batchLines && (
+                  <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                    <span>{tr("studio_batch_hint")}</span>
+                    <span className="font-mono tabular-nums">
+                      {tr("studio_batch_count", { n: promptItems.length })}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-1.5">
@@ -795,6 +1314,7 @@ export function PlaygroundTab({
                         max={maxDur}
                         value={curDuration}
                         onChange={(e) => pickDuration(e.target.value)}
+                        onBlur={() => pickDuration(String(durationNum))}
                         className="h-8 px-2 text-center font-mono text-xs tabular-nums"
                       />
                     </div>
@@ -843,7 +1363,7 @@ export function PlaygroundTab({
                     <div className="space-y-1.5">
                       <Label>{tr("studio_label_resolution")}</Label>
                       <Select value={curResolution} onValueChange={pickResolution}>
-                        <SelectTrigger size="sm" className="h-8 w-full text-xs font-mono">
+                        <SelectTrigger size="sm" className="h-8 w-full text-xs font-mono bg-background">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -863,7 +1383,7 @@ export function PlaygroundTab({
                       onValueChange={setFlowProfile}
                       onOpenChange={(open) => open && loadFlowProfiles()}
                     >
-                      <SelectTrigger size="sm" className="h-8 w-full text-xs font-mono">
+                      <SelectTrigger size="sm" className="h-8 w-full text-xs font-mono bg-background">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -904,7 +1424,7 @@ export function PlaygroundTab({
                         if (next === "jpeg" && imageBg === "transparent") setImageBg("auto")
                       }}
                     >
-                      <SelectTrigger size="sm" className="h-8 w-full text-xs font-mono">
+                      <SelectTrigger size="sm" className="h-8 w-full text-xs font-mono bg-background">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -933,7 +1453,7 @@ export function PlaygroundTab({
                         if (next === "transparent" && outputFormat === "jpeg") setOutputFormat("png")
                       }}
                     >
-                      <SelectTrigger size="sm" className="h-8 w-full text-xs">
+                      <SelectTrigger size="sm" className="h-8 w-full text-xs bg-background">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -952,174 +1472,174 @@ export function PlaygroundTab({
                 </div>
               )}
 
-              {/* Multimodal Reference Media Dropzone (Muse: Image/Video/Audio/PDF; Flow: Images only, up to 4) */}
+              {/* Multimodal Reference Media Dropzone (Image, Video, Audio, PDF + Remote URL) */}
               <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <Label>{tr("label_refs")}</Label>
-                      {refs.length > 0 && (
-                        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                          {`${refs.length}/${curMaxRefs}`}
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Label>{tr("label_refs")}</Label>
+                    {refs.length > 0 && (
+                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {`${refs.length}/${curMaxRefs}`}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="studio-add-url-toggle"
+                      onClick={() => setUrlOpen((v) => !v)}
+                      className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                    >
+                      <Link2 className="size-3" />
+                      {tr("studio_add_url")}
+                    </button>
+                    {refs.length > 0 && (
                       <button
                         type="button"
-                        data-testid="studio-add-url-toggle"
-                        onClick={() => setUrlOpen((v) => !v)}
+                        onClick={() => setRefs([])}
                         className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
                       >
-                        <Link2 className="size-3" />
-                        {tr("studio_add_url")}
+                        <Trash2 className="size-3" />
+                        {tr("studio_clear_refs")}
                       </button>
-                      {refs.length > 0 && (
+                    )}
+                  </div>
+                </div>
+
+                {urlOpen && (
+                  <div className="flex items-center gap-1.5" data-testid="studio-url-bar">
+                    <Select value={urlKind} onValueChange={(v) => setUrlKind(v as RefKind)}>
+                      <SelectTrigger size="sm" className="h-8 w-[88px] shrink-0 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="image">{tr("studio_ref_kind_image")}</SelectItem>
+                        <SelectItem value="video">{tr("studio_ref_kind_video")}</SelectItem>
+                        {!isFlow && <SelectItem value="audio">{tr("studio_ref_kind_audio")}</SelectItem>}
+                        {!isFlow && <SelectItem value="document">{tr("studio_ref_kind_doc")}</SelectItem>}
+                      </SelectContent>
+                    </Select>
+                    <Input
+                      value={urlInput}
+                      onChange={(e) => setUrlInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault()
+                          handleAddRemoteUrl()
+                        }
+                      }}
+                      placeholder={tr(isFlow ? "studio_url_placeholder_flow" : "studio_url_placeholder")}
+                      className="h-8 text-xs font-mono"
+                      data-testid="studio-url-input"
+                    />
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={handleAddRemoteUrl}
+                      data-testid="studio-url-add-btn"
+                    >
+                      <Plus className="size-3" />
+                      {tr("studio_url_add_btn")}
+                    </Button>
+                  </div>
+                )}
+
+                <div
+                  onClick={() => fileInputRef.current?.click()}
+                  onDragOver={(e) => {
+                    e.preventDefault()
+                    setDragActive(true)
+                  }}
+                  onDragLeave={() => setDragActive(false)}
+                  onDrop={(e) => {
+                    e.preventDefault()
+                    setDragActive(false)
+                    readFiles(e.dataTransfer.files)
+                  }}
+                  className={cn(
+                    "flex items-center gap-2.5 rounded-lg border border-dashed p-2.5 transition-colors cursor-pointer",
+                    dragActive
+                      ? "border-foreground bg-accent"
+                      : "border-border hover:border-foreground/40 hover:bg-muted/40"
+                  )}
+                >
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept={isFlow ? FLOW_REF_ACCEPT : REF_ACCEPT}
+                    multiple
+                    className="hidden"
+                    data-testid="studio-ref-file-input"
+                    onChange={(e) => {
+                      readFiles(e.target.files)
+                      e.target.value = ""
+                    }}
+                  />
+                  <div className="flex size-8 shrink-0 items-center justify-center rounded-md border bg-background">
+                    <Upload className="size-3.5 text-muted-foreground" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium leading-tight">{tr("studio_drop_title")}</div>
+                    <div className="text-[11px] text-muted-foreground leading-snug">
+                      {tr(isFlow ? "studio_drop_sub_flow" : "studio_drop_sub", { n: curMaxRefs })}
+                    </div>
+                  </div>
+                </div>
+
+                {taggedRefs.length > 0 && (
+                  <div className="flex flex-wrap gap-2 pt-0.5" data-testid="studio-ref-list">
+                    {taggedRefs.map(({ item, fullTag, shortTag }) => (
+                      <div
+                        key={item.id}
+                        title={item.name}
+                        className="group relative flex size-14 items-center justify-center overflow-hidden rounded-md border bg-muted/60"
+                      >
+                        {item.kind === "image" && item.previewUrl ? (
+                          <img src={item.previewUrl} alt={item.name} className="size-full object-cover" />
+                        ) : item.kind === "video" && item.previewUrl ? (
+                          <>
+                            <img src={item.previewUrl} alt={item.name} className="size-full object-cover opacity-80" />
+                            <Video className="absolute size-4 text-white drop-shadow" />
+                          </>
+                        ) : item.kind === "video" ? (
+                          <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
+                            <Video className="size-4" />
+                            <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
+                          </div>
+                        ) : item.kind === "audio" ? (
+                          <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
+                            <Music className="size-4" />
+                            <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
+                          </div>
+                        ) : (
+                          <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
+                            <FileText className="size-4" />
+                            <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
+                          </div>
+                        )}
                         <button
                           type="button"
-                          onClick={() => setRefs([])}
-                          className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                          disabled={!fullTag}
+                          onClick={() => insertTag(fullTag)}
+                          title={fullTag || item.name}
+                          className="absolute bottom-0.5 left-0.5 rounded bg-black/80 px-1 py-0.2 font-mono text-[9px] text-zinc-100 hover:bg-primary hover:text-primary-foreground cursor-pointer disabled:cursor-default"
                         >
-                          <Trash2 className="size-3" />
-                          {tr("studio_clear_refs")}
+                          {shortTag}
                         </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {urlOpen && (
-                    <div className="flex items-center gap-1.5" data-testid="studio-url-bar">
-                      <Select value={urlKind} onValueChange={(v) => setUrlKind(v as RefKind)}>
-                        <SelectTrigger size="sm" className="h-8 w-[88px] shrink-0 text-xs">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="image">{tr("studio_ref_kind_image")}</SelectItem>
-                          <SelectItem value="video">{tr("studio_ref_kind_video")}</SelectItem>
-                          {!isFlow && <SelectItem value="audio">{tr("studio_ref_kind_audio")}</SelectItem>}
-                          {!isFlow && <SelectItem value="document">{tr("studio_ref_kind_doc")}</SelectItem>}
-                        </SelectContent>
-                      </Select>
-                      <Input
-                        value={urlInput}
-                        onChange={(e) => setUrlInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault()
-                            handleAddRemoteUrl()
-                          }
-                        }}
-                        placeholder={tr(isFlow ? "studio_url_placeholder_flow" : "studio_url_placeholder")}
-                        className="h-8 text-xs font-mono"
-                        data-testid="studio-url-input"
-                      />
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        onClick={handleAddRemoteUrl}
-                        data-testid="studio-url-add-btn"
-                      >
-                        <Plus className="size-3" />
-                        {tr("studio_url_add_btn")}
-                      </Button>
-                    </div>
-                  )}
-
-                  <div
-                    onClick={() => fileInputRef.current?.click()}
-                    onDragOver={(e) => {
-                      e.preventDefault()
-                      setDragActive(true)
-                    }}
-                    onDragLeave={() => setDragActive(false)}
-                    onDrop={(e) => {
-                      e.preventDefault()
-                      setDragActive(false)
-                      readFiles(e.dataTransfer.files)
-                    }}
-                    className={cn(
-                      "flex items-center gap-2.5 rounded-lg border border-dashed p-2.5 transition-colors cursor-pointer",
-                      dragActive
-                        ? "border-foreground bg-accent"
-                        : "border-border hover:border-foreground/40 hover:bg-muted/40"
-                    )}
-                  >
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept={isFlow ? FLOW_REF_ACCEPT : REF_ACCEPT}
-                      multiple
-                      className="hidden"
-                      data-testid="studio-ref-file-input"
-                      onChange={(e) => {
-                        readFiles(e.target.files)
-                        e.target.value = ""
-                      }}
-                    />
-                    <div className="flex size-8 shrink-0 items-center justify-center rounded-md border bg-background">
-                      <Upload className="size-3.5 text-muted-foreground" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium leading-tight">{tr("studio_drop_title")}</div>
-                      <div className="text-[11px] text-muted-foreground leading-snug">
-                        {tr(isFlow ? "studio_drop_sub_flow" : "studio_drop_sub", { n: curMaxRefs })}
-                      </div>
-                    </div>
-                  </div>
-
-                  {taggedRefs.length > 0 && (
-                    <div className="flex flex-wrap gap-2 pt-0.5" data-testid="studio-ref-list">
-                      {taggedRefs.map(({ item, num, fullTag, shortTag }) => (
-                        <div
-                          key={item.id}
-                          title={item.name}
-                          className="group relative flex size-14 items-center justify-center overflow-hidden rounded-md border bg-muted/60"
+                        <button
+                          type="button"
+                          onClick={() => setRefs((prev) => prev.filter((x) => x.id !== item.id))}
+                          aria-label={tr("btn_delete")}
+                          className="absolute top-0.5 right-0.5 flex size-4 items-center justify-center rounded-full bg-black/80 text-white hover:bg-destructive cursor-pointer"
                         >
-                          {item.kind === "image" && item.previewUrl ? (
-                            <img src={item.previewUrl} alt={item.name} className="size-full object-cover" />
-                          ) : item.kind === "video" && item.previewUrl ? (
-                            <>
-                              <img src={item.previewUrl} alt={item.name} className="size-full object-cover opacity-80" />
-                              <Video className="absolute size-4 text-white drop-shadow" />
-                            </>
-                          ) : item.kind === "video" ? (
-                            <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
-                              <Video className="size-4" />
-                              <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
-                            </div>
-                          ) : item.kind === "audio" ? (
-                            <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
-                              <Music className="size-4" />
-                              <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
-                            </div>
-                          ) : (
-                            <div className="flex flex-col items-center gap-0.5 text-muted-foreground">
-                              <FileText className="size-4" />
-                              <span className="max-w-12 truncate px-0.5 text-[9px]">{item.name}</span>
-                            </div>
-                          )}
-                          <button
-                            type="button"
-                            disabled={isFlow || !fullTag}
-                            onClick={() => !isFlow && insertTag(fullTag)}
-                            title={isFlow ? item.name : fullTag || item.name}
-                            className="absolute bottom-0.5 left-0.5 rounded bg-black/80 px-1 py-0.2 font-mono text-[9px] text-zinc-100 hover:bg-primary hover:text-primary-foreground cursor-pointer disabled:cursor-default disabled:hover:bg-black/80 disabled:hover:text-zinc-100"
-                          >
-                            {isFlow ? `#${num}` : shortTag}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setRefs((prev) => prev.filter((x) => x.id !== item.id))}
-                            aria-label={tr("btn_delete")}
-                            className="absolute top-0.5 right-0.5 flex size-4 items-center justify-center rounded-full bg-black/80 text-white hover:bg-destructive cursor-pointer"
-                          >
-                            <X className="size-2.5" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                          <X className="size-2.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
 
               {/* Advanced API Options (Model, Resolution, Response Format, Timeout, Extra) */}
               <div className="rounded-lg border bg-muted/20">
@@ -1143,80 +1663,76 @@ export function PlaygroundTab({
 
                 {advOpen && (
                   <div className="space-y-3 border-t px-3 py-3" data-testid="studio-advanced-panel">
-                    {!(isFlow && mode === "video") && (
-                      <div className="grid grid-cols-2 gap-2">
-                        {!isFlow && (
-                          <div className="space-y-1">
-                            <Label className="text-[11px]">{tr("studio_label_model")}</Label>
-                            {mode === "video" ? (
-                              <Select value={videoModel} onValueChange={setVideoModel}>
-                                <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  {VIDEO_MODELS.map((m) => (
-                                    <SelectItem key={m} value={m} className="font-mono text-xs">
-                                      {m}
-                                    </SelectItem>
-                                  ))}
-                                </SelectContent>
-                              </Select>
-                            ) : (
-                              <Select value={imageModel} onValueChange={setImageModel}>
-                                <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  {IMAGE_MODELS.map((m) => (
-                                    <SelectItem key={m} value={m} className="font-mono text-xs">
-                                      {m}
-                                    </SelectItem>
-                                  ))}
-                                </SelectContent>
-                              </Select>
-                            )}
-                          </div>
-                        )}
-
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <Label className="text-[11px]">{tr("studio_label_model")}</Label>
                         {mode === "video" ? (
-                          <div className="space-y-1">
-                            <Label className="text-[11px]">{tr("studio_label_resolution")}</Label>
-                            <Select value={resolution} onValueChange={setResolution}>
-                              <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                {VIDEO_RESOLUTIONS.map((r) => (
-                                  <SelectItem key={r} value={r} className="font-mono text-xs">
-                                    {r === "auto" ? tr("studio_res_auto") : r}
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                          </div>
+                          <Select value={videoModel} onValueChange={setVideoModel}>
+                            <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {VIDEO_MODELS.map((m) => (
+                                <SelectItem key={m} value={m} className="font-mono text-xs">
+                                  {m}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
                         ) : (
-                          <div className="space-y-1">
-                            <Label className="text-[11px]">{tr("studio_label_response_format")}</Label>
-                            <Select
-                              value={responseFormat}
-                              onValueChange={(v) => setResponseFormat(v as ResponseFormat)}
-                            >
-                              <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                <SelectItem value="url" className="font-mono text-xs">
-                                  url
+                          <Select value={imageModel} onValueChange={setImageModel}>
+                            <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {IMAGE_MODELS.map((m) => (
+                                <SelectItem key={m} value={m} className="font-mono text-xs">
+                                  {m}
                                 </SelectItem>
-                                <SelectItem value="b64_json" className="font-mono text-xs">
-                                  b64_json
-                                </SelectItem>
-                              </SelectContent>
-                            </Select>
-                          </div>
+                              ))}
+                            </SelectContent>
+                          </Select>
                         )}
                       </div>
-                    )}
+
+                      {mode === "video" ? (
+                        <div className="space-y-1">
+                          <Label className="text-[11px]">{tr("studio_label_resolution")}</Label>
+                          <Select value={resolution} onValueChange={setResolution}>
+                            <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {VIDEO_RESOLUTIONS.map((r) => (
+                                <SelectItem key={r} value={r} className="font-mono text-xs">
+                                  {r === "auto" ? tr("studio_res_auto") : r}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      ) : (
+                        <div className="space-y-1">
+                          <Label className="text-[11px]">{tr("studio_label_response_format")}</Label>
+                          <Select
+                            value={responseFormat}
+                            onValueChange={(v) => setResponseFormat(v as ResponseFormat)}
+                          >
+                            <SelectTrigger size="sm" className="h-8 text-xs font-mono bg-background">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="url" className="font-mono text-xs">
+                                url
+                              </SelectItem>
+                              <SelectItem value="b64_json" className="font-mono text-xs">
+                                b64_json
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      )}
+                    </div>
 
                     <div className="space-y-1">
                       <Label htmlFor="studio-timeout" className="text-[11px]">
@@ -1226,53 +1742,126 @@ export function PlaygroundTab({
                         id="studio-timeout"
                         type="number"
                         min={10}
-                        max={600}
+                        max={maxTimeoutSec}
                         value={timeoutSec}
                         onChange={(e) => setTimeoutSec(e.target.value)}
-                        placeholder={tr("studio_timeout_placeholder")}
+                        onBlur={() => {
+                          const raw = timeoutSec.trim()
+                          if (!raw) return
+                          const n = Number(raw)
+                          if (Number.isFinite(n)) {
+                            setTimeoutSec(String(Math.max(10, Math.min(maxTimeoutSec, Math.round(n)))))
+                          } else {
+                            setTimeoutSec("")
+                          }
+                        }}
+                        placeholder={tr("studio_timeout_placeholder", { max: maxTimeoutSec })}
                         className="h-8 text-xs font-mono bg-background"
                       />
                     </div>
 
-                    {!isFlow && (
-                      <div className="space-y-1">
-                        <Label htmlFor="studio-extra" className="text-[11px]">
-                          {tr("studio_label_extra")}
-                        </Label>
-                        <Input
-                          id="studio-extra"
-                          value={extraText}
-                          onChange={(e) => setExtraText(e.target.value)}
-                          placeholder={tr("studio_extra_placeholder")}
-                          className="h-8 text-xs bg-background"
-                        />
-                      </div>
-                    )}
+                    <div className="space-y-1">
+                      <Label htmlFor="studio-extra" className="text-[11px]">
+                        {tr("studio_label_extra")}
+                      </Label>
+                      <Input
+                        id="studio-extra"
+                        value={extraText}
+                        onChange={(e) => setExtraText(e.target.value)}
+                        placeholder={tr("studio_extra_placeholder")}
+                        className="h-8 text-xs bg-background"
+                      />
+                    </div>
                   </div>
                 )}
               </div>
 
-              <Separator />
+              {showParallelRow && (
+                <>
+                  <Separator />
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2">
+                    <div className="flex items-center gap-1.5 text-xs">
+                      <Layers className="size-3.5 text-muted-foreground shrink-0" />
+                      <Label htmlFor="studio-parallel" className="text-xs font-medium cursor-pointer">
+                        {tr("studio_parallel_label")}
+                      </Label>
+                      <InfoHint text={tr("studio_parallel_hint")} />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {tr("studio_ready_accounts", { n: readyAccounts })}
+                      </span>
+                      {typeof serverMaxConcurrency === "number" &&
+                        serverMaxConcurrency > 0 &&
+                        parallelLimit > serverMaxConcurrency && (
+                          <span
+                            data-testid="studio-server-cap-note"
+                            className="font-mono text-[10px] text-amber-600 dark:text-amber-400 tabular-nums"
+                          >
+                            {tr("studio_parallel_capped", { cap: serverMaxConcurrency })}
+                          </span>
+                        )}
+                      {readyAccounts > 0 && effectiveParallel > readyAccounts && (
+                        <span
+                          data-testid="studio-account-queue-note"
+                          className="text-[10px] text-amber-600 dark:text-amber-400"
+                        >
+                          {tr("studio_parallel_acc_note")}
+                        </span>
+                      )}
+                      <Input
+                        id="studio-parallel"
+                        data-testid="studio-parallel-input"
+                        type="number"
+                        min={1}
+                        max={MAX_STUDIO_PARALLEL}
+                        value={parallelInput}
+                        onChange={(e) => {
+                          const raw = e.target.value
+                          setParallelInput(raw)
+                          const n = Number(raw)
+                          if (Number.isInteger(n) && n >= 1 && n <= MAX_STUDIO_PARALLEL) {
+                            setParallelLimit(n)
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = parallelInput.trim()
+                          const parsed = Number(raw)
+                          const n =
+                            raw !== "" && Number.isFinite(parsed)
+                              ? Math.max(1, Math.min(MAX_STUDIO_PARALLEL, Math.round(parsed)))
+                              : 3
+                          setParallelLimit(n)
+                          setParallelInput(String(n))
+                        }}
+                        className="h-7 w-14 bg-background px-1.5 text-center font-mono text-xs tabular-nums"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
 
               <Button
                 type="submit"
                 size="lg"
                 className="w-full justify-between"
-                disabled={busy || !prompt.trim()}
+                disabled={promptItems.length === 0}
                 data-testid="studio-generate-btn"
               >
                 <span className="inline-flex items-center gap-2">
-                  {busy ? <Loader2 className="size-4 animate-spin" /> : <Sparkles className="size-4" />}
+                  <Sparkles className="size-4" />
                   <span>
-                    {busy
-                      ? formatWait(phase, elapsed)
+                    {promptItems.length > 1
+                      ? tr(mode === "video" ? "studio_btn_gen_video_many" : "studio_btn_gen_image_many", {
+                          n: promptItems.length,
+                        })
                       : mode === "video"
                         ? tr("btn_gen_video")
                         : tr("btn_gen_image")}
                   </span>
                 </span>
                 <span className="rounded bg-background/15 px-2 py-0.5 font-mono text-[11px] tabular-nums">
-                  {mode === "video" ? `${curRatio}, ${durationNum}s` : ratio}
+                  {mode === "video" ? `${ratio}, ${durationNum}s` : ratio}
                 </span>
               </Button>
             </form>
@@ -1286,7 +1875,7 @@ export function PlaygroundTab({
               <CardTitle className="text-sm">{tr("studio_stage_title")}</CardTitle>
               <Badge
                 variant={
-                  busy
+                  stageBusy
                     ? "warning"
                     : stage?.ok
                       ? "success"
@@ -1295,8 +1884,8 @@ export function PlaygroundTab({
                         : "secondary"
                 }
               >
-                {busy
-                  ? formatWait(phase, elapsed)
+                {stageBusy
+                  ? formatWait(stagePhase, stageElapsed)
                   : stage?.ok
                     ? tr("play_ok")
                     : stage && !stage.ok
@@ -1306,6 +1895,11 @@ export function PlaygroundTab({
               {stage?.ok && stage.elapsedSec && (
                 <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                   {`${stage.elapsedSec}s${stage.bytes ? `, ${fmtBytes(stage.bytes)}` : ""}${stage.profile ? `, ${stage.profile}` : ""}`}
+                </span>
+              )}
+              {activeAccountLabel && (
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  {activeAccountLabel}
                 </span>
               )}
             </div>
@@ -1391,20 +1985,135 @@ export function PlaygroundTab({
           </CardHeader>
 
           <CardContent className="flex flex-1 flex-col gap-3 pt-4">
+            {jobs.length > 0 && (
+              <div
+                data-testid="studio-job-queue"
+                className="rounded-lg border bg-muted/20 p-2.5 space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="font-medium text-foreground">{tr("studio_queue_title")}</span>
+                    {runningCount > 0 && (
+                      <Badge variant="warning" className="h-5 px-1.5 font-mono text-[10px] tabular-nums">
+                        {tr("studio_queue_running", { n: runningCount })}
+                      </Badge>
+                    )}
+                    {waitingCount > 0 && (
+                      <Badge variant="secondary" className="h-5 px-1.5 font-mono text-[10px] tabular-nums">
+                        {tr("studio_queue_waiting", { n: waitingCount })}
+                      </Badge>
+                    )}
+                  </div>
+                  {finishedCount > 0 && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      data-testid="studio-clear-finished"
+                      onClick={handleClearFinished}
+                    >
+                      {tr("studio_queue_clear_done")}
+                    </Button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 max-h-[136px] overflow-y-auto pr-0.5">
+                  {jobs.map((job) => {
+                    const isSelected = !previewStage && selectedJobId === job.id
+                    const isRunning = job.status === "queued" || job.status === "processing"
+                    const isWaiting = job.status === "waiting"
+                    const canDismiss = isWaiting || job.status === "completed" || job.status === "failed"
+                    const liveSec =
+                      isRunning && job.startedAt
+                        ? Math.max(0, Math.floor((nowMs - job.startedAt) / 1000))
+                        : null
+
+                    return (
+                      <div
+                        key={job.id}
+                        data-testid="studio-job-item"
+                        data-job-status={job.status}
+                        className={cn(
+                          "flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-xs transition-colors",
+                          isSelected
+                            ? "border-foreground/70 bg-accent text-foreground"
+                            : "border-border bg-background/80 text-muted-foreground hover:border-foreground/30 hover:text-foreground"
+                        )}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPreviewStage(null)
+                            setSelectedJobId(job.id)
+                            setRawOpen(false)
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left cursor-pointer"
+                        >
+                          {job.status === "processing" ? (
+                            <Loader2 className="size-3.5 shrink-0 animate-spin text-amber-500" />
+                          ) : job.status === "queued" ? (
+                            <Clock className="size-3.5 shrink-0 text-amber-500" />
+                          ) : isWaiting ? (
+                            <Clock className="size-3.5 shrink-0 text-muted-foreground" />
+                          ) : job.status === "completed" ? (
+                            <CheckCircle2 className="size-3.5 shrink-0 text-emerald-500" />
+                          ) : (
+                            <XCircle className="size-3.5 shrink-0 text-red-500" />
+                          )}
+                          {job.kind === "video" ? (
+                            <Film className="size-3 shrink-0 opacity-70" />
+                          ) : (
+                            <ImageIcon className="size-3 shrink-0 opacity-70" />
+                          )}
+                          <span className="min-w-0 flex-1 truncate text-[11px] font-medium">
+                            {job.prompt}
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] opacity-80 tabular-nums">
+                            {liveSec !== null
+                              ? job.status === "queued"
+                                ? `${tr("studio_job_queued_short")} ${liveSec}s`
+                                : `${liveSec}s`
+                              : isWaiting
+                                ? tr("studio_job_waiting_short")
+                                : job.elapsedSec
+                                  ? `${job.elapsedSec}s`
+                                  : ""}
+                          </span>
+                        </button>
+                        {canDismiss && (
+                          <button
+                            type="button"
+                            data-testid="studio-job-remove"
+                            onClick={() => handleRemoveJob(job.id)}
+                            title={isWaiting ? tr("btn_cancel") : tr("btn_close")}
+                            aria-label={isWaiting ? tr("btn_cancel") : tr("btn_close")}
+                            className="flex size-4 shrink-0 items-center justify-center rounded hover:bg-muted text-muted-foreground hover:text-foreground cursor-pointer"
+                          >
+                            <X className="size-2.5" />
+                          </button>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
             <div
               data-testid="studio-stage-canvas"
               className="studio-stage-grid relative flex flex-1 flex-col items-center justify-center gap-3 overflow-hidden rounded-xl border bg-muted/20 p-5 text-center"
             >
-              {busy ? (
+              {stageBusy ? (
                 <div className="flex flex-col items-center gap-3">
                   <Loader2 className="size-8 animate-spin text-foreground" />
                   <div className="rounded-full border bg-background/90 px-3.5 py-1.5 font-mono text-xs text-muted-foreground tabular-nums">
-                    {formatWait(phase, elapsed)}
+                    {formatWait(stagePhase, stageElapsed)}
                   </div>
                 </div>
               ) : stage?.ok && stage.url ? (
                 stage.kind === "video" ? (
                   <video
+                    key={stage.url}
                     src={stage.url}
                     controls
                     playsInline
@@ -1412,20 +2121,41 @@ export function PlaygroundTab({
                   />
                 ) : (
                   <img
+                    key={stage.url}
                     src={stage.url}
                     alt={stage.prompt || ""}
-                    style={{
-                      backgroundImage:
-                        "linear-gradient(45deg, rgba(128,128,128,.22) 25%, transparent 25%), linear-gradient(-45deg, rgba(128,128,128,.22) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, rgba(128,128,128,.22) 75%), linear-gradient(-45deg, transparent 75%, rgba(128,128,128,.22) 75%)",
-                      backgroundSize: "16px 16px",
-                      backgroundPosition: "0 0, 0 8px, 8px -8px, -8px 0px",
-                    }}
-                    className="max-h-[460px] max-w-full rounded-lg border object-contain shadow-md"
+                    className="max-h-[460px] max-w-full rounded-lg border bg-black/30 object-contain shadow-md"
                   />
                 )
               ) : stage && !stage.ok ? (
-                <div className="max-w-md rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-500">
-                  {stage.error}
+                <div className="max-w-md rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-500 flex flex-col gap-2">
+                  <div className="break-words">{stage.error}</div>
+                  <div className="flex justify-end">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      data-testid="btn-copy-playground-error"
+                      onClick={async () => {
+                        try {
+                          await copyToClipboard(
+                            formatPlaygroundErrorReport(
+                              stage.kind,
+                              stage.prompt || "",
+                              stage.error || "",
+                              stage.taskId
+                            )
+                          )
+                          toast.success(tr("toast_error_copied"))
+                        } catch {
+                          toast.error(tr("toast_copy_fail"))
+                        }
+                      }}
+                    >
+                      <Copy className="size-3" />
+                      {tr("btn_copy_error")}
+                    </Button>
+                  </div>
                 </div>
               ) : (
                 <div className="flex max-w-sm flex-col items-center gap-3">
@@ -1446,7 +2176,7 @@ export function PlaygroundTab({
               )}
             </div>
 
-            {Boolean(stage?.raw || stage?.request) && (
+            {(advOpen || (stage && !stage.ok)) && Boolean(stage?.raw || stage?.request) && (
               <div>
                 <button
                   type="button"
@@ -1458,13 +2188,7 @@ export function PlaygroundTab({
                 </button>
                 {rawOpen && (
                   <pre className="mt-1.5 max-h-48 overflow-auto rounded-lg border bg-muted/30 p-3 font-mono text-[11px]">
-                    {JSON.stringify(
-                      summarizeJsonValue(
-                        stage?.raw ? { request: stage.request, response: stage.raw } : { request: stage?.request }
-                      ),
-                      null,
-                      2
-                    )}
+                    {stageJsonText}
                   </pre>
                 )}
               </div>
@@ -1504,13 +2228,15 @@ export function PlaygroundTab({
                     <button
                       type="button"
                       onClick={() => {
-                        setStage({
+                        setSelectedJobId(null)
+                        setPreviewStage({
                           kind: isVideo ? "video" : "image",
                           ok: true,
                           url: m.url,
                           bytes: m.bytes,
                           prompt: m.name,
                         })
+                        setRawOpen(false)
                         window.scrollTo({ top: 0, behavior: "smooth" })
                       }}
                       className="relative block aspect-video w-full overflow-hidden bg-muted/40 cursor-pointer"

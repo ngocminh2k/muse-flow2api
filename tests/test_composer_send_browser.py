@@ -16,8 +16,9 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[1])
 args = parser.parse_args()
 root = args.root.resolve()
+sys.path.insert(0, str(root / "src"))
 sys.path.insert(0, str(root))
-spec = importlib.util.spec_from_file_location('composer_send_candidate', root / 'engine.py')
+spec = importlib.util.spec_from_file_location('composer_send_candidate', root / "src" / "muse2api" / 'engine.py')
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
@@ -90,7 +91,7 @@ with tempfile.TemporaryDirectory(prefix='muse-send-test-', dir=Path.home()) as h
         print('PASS: retry uses the same scoped send control')
 
         for label, text, test_id in (
-            ('\u53d1\u9001', '', ''), ('\u50b3\u9001', '', ''), ('', 'Send', ''),
+            ('发送', '', ''), ('傳送', '', ''), ('', 'Send', ''),
             ('', '', 'hatch-composer-send-button'), ('Send message', '', '')):
             fixture(label=label, text=text, test_id=test_id)
             page.js("document.querySelector('textarea').value='localized prompt'")

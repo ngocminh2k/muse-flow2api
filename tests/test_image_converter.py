@@ -10,10 +10,10 @@ from pathlib import Path
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 
-import image_converter as ic  # noqa: E402
+from muse2api import image_converter as ic  # noqa: E402
 
 
 class TestImageConverterValidation(unittest.TestCase):

@@ -19,6 +19,7 @@ import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/compon
 import { Textarea } from "@/components/ui/textarea"
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
+import { usePersistedState } from "@/lib/storage"
 import type { AutoImportJob, AutoImportRow, Lang, ProxyPoolEntry } from "@/lib/types"
 import { isProxyEligible } from "@/lib/utils"
 
@@ -35,11 +36,13 @@ interface AutoImportDialogProps {
   onOpenChange: (open: boolean) => void
   onRefreshData: () => Promise<void> | void
   onPreviewImage: (title: string, blobUrl: string) => void
+  onJobChange?: (job: AutoImportJob | null) => void
 }
 
 interface ParsedItem {
   email: string
   has_2fa?: boolean
+  has_email_otp?: boolean
   existing_id?: string | null
   proxy?: { server: string } | null
 }
@@ -55,14 +58,49 @@ export function AutoImportDialog({
   onOpenChange,
   onRefreshData,
   onPreviewImage,
+  onJobChange,
 }: AutoImportDialogProps) {
   const [lines, setLines] = useState("")
-  const [upsert, setUpsert] = useState(true)
-  const [httpTest, setHttpTest] = useState(true)
-  const [browserTest, setBrowserTest] = useState(true)
-  const [proxyMode, setProxyMode] = useState<"pool" | "default">("pool")
-  const [allowShare, setAllowShare] = useState(true)
-  const [timeoutSec, setTimeoutSec] = useState("300")
+  const [upsert, setUpsert] = usePersistedState<boolean>(
+    "muse2api_ai_upsert",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [saveCreds, setSaveCreds] = usePersistedState<boolean>(
+    "muse2api_ai_save_creds",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [httpTest, setHttpTest] = usePersistedState<boolean>(
+    "muse2api_ai_http_test",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [browserTest, setBrowserTest] = usePersistedState<boolean>(
+    "muse2api_ai_browser_test",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [proxyMode, setProxyMode] = usePersistedState<"pool" | "default">(
+    "muse2api_ai_proxy_mode",
+    "pool",
+    (v): v is "pool" | "default" => v === "pool" || v === "default"
+  )
+  const [allowShare, setAllowShare] = usePersistedState<boolean>(
+    "muse2api_ai_allow_share",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [timeoutSec, setTimeoutSec] = usePersistedState<string>(
+    "muse2api_ai_timeout",
+    "300",
+    (v): v is string => typeof v === "string"
+  )
+  const [concurrency, setConcurrency] = usePersistedState<string>(
+    "muse2api_ai_concurrency",
+    "3",
+    (v): v is string => typeof v === "string"
+  )
 
   const [error, setError] = useState("")
   const [parsedPreview, setParsedPreview] = useState<ParsedItem[] | null>(null)
@@ -74,6 +112,13 @@ export function AutoImportDialog({
   const lastDoneRef = useRef(0)
   const openRef = useRef(open)
   openRef.current = open
+  const onJobChangeRef = useRef(onJobChange)
+  onJobChangeRef.current = onJobChange
+
+  const updateJob = (next: AutoImportJob | null) => {
+    setJob(next)
+    onJobChangeRef.current?.(next)
+  }
 
   const stopPoll = () => {
     if (pollRef.current !== null) {
@@ -87,7 +132,8 @@ export function AutoImportDialog({
     pollRef.current = window.setInterval(async () => {
       try {
         const next = await api<AutoImportJob>(`/admin/auto-import/status/${encodeURIComponent(jobId)}`)
-        setJob(next)
+        if (!openRef.current) return
+        updateJob(next)
         const doneNow = (next.counts?.succeeded || 0) + (next.counts?.warning || 0)
         if (doneNow > lastDoneRef.current) {
           lastDoneRef.current = doneNow
@@ -115,7 +161,7 @@ export function AutoImportDialog({
         const r = await api<{ job?: AutoImportJob }>("/admin/auto-import/latest")
         if (!openRef.current) return
         if (r?.job) {
-          setJob(r.job)
+          updateJob(r.job)
           lastDoneRef.current = (r.job.counts?.succeeded || 0) + (r.job.counts?.warning || 0)
           if (r.job.status === "running") startPoll(r.job.job_id)
         }
@@ -129,11 +175,10 @@ export function AutoImportDialog({
   const poolSummary = () => {
     const enabled = proxies.filter(isProxyEligible)
     if (!enabled.length) return tr("ai_pool_empty")
-    const idle = enabled.filter((p) => !(p.assigned_accounts && p.assigned_accounts.length)).length
     const cap = maxAccountsPerProxy || 5
     const total = enabled.length * cap
     const free = enabled.reduce((acc, p) => acc + Math.max(0, cap - (p.assigned_accounts?.length || 0)), 0)
-    return tr("ai_pool_slots", { free, total, idle, enabled: enabled.length })
+    return tr("ai_pool_slots", { free, total, enabled: enabled.length })
   }
 
   const handleValidate = async (rawOverride?: string) => {
@@ -182,19 +227,22 @@ export function AutoImportDialog({
     setError("")
     setStarting(true)
     try {
+      const parsedConc = Math.max(1, Math.min(10, Math.round(Number(concurrency) || 3)))
       const started = await api<AutoImportJob>("/admin/auto-import/start", {
         method: "POST",
         body: {
           lines,
           upsert_by_label: upsert,
+          save_credentials: saveCreds,
           proxy_mode: proxyMode,
           allow_proxy_sharing: allowShare,
           run_http_test: httpTest,
           run_browser_test: browserTest,
           timeout: Number(timeoutSec) || 300,
+          concurrency: parsedConc,
         },
       })
-      setJob(started)
+      updateJob(started)
       setParsedPreview(null)
       lastDoneRef.current = 0
       setLines("")
@@ -206,14 +254,18 @@ export function AutoImportDialog({
     }
   }
 
-  const handleJobAction = async (action: "resume" | "skip" | "cancel") => {
+  const handleJobAction = async (action: "resume" | "skip" | "cancel", rowIndex?: number) => {
     if (!job) return
     try {
+      const qs =
+        (action === "resume" || action === "skip") && typeof rowIndex === "number"
+          ? `?index=${encodeURIComponent(rowIndex)}`
+          : ""
       const updated = await api<AutoImportJob>(
-        `/admin/auto-import/${action}/${encodeURIComponent(job.job_id)}`,
+        `/admin/auto-import/${action}/${encodeURIComponent(job.job_id)}${qs}`,
         { method: "POST" }
       )
-      setJob(updated)
+      updateJob(updated)
       if (action === "cancel") stopPoll()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
@@ -241,6 +293,38 @@ export function AutoImportDialog({
 
   const running = job?.status === "running"
 
+  const rowStatusLabel = (st: string): string => {
+    switch (st) {
+      case "pending":
+        return tr("ai_st_pending")
+      case "logging_in":
+        return tr("ai_st_logging_in")
+      case "needs_human":
+        return tr("ai_st_needs_human")
+      case "testing_http":
+        return tr("ai_st_testing_http")
+      case "testing_browser":
+        return tr("ai_st_testing_browser")
+      case "succeeded":
+        return tr("ai_st_succeeded")
+      case "warning":
+        return tr("ai_st_warning")
+      case "failed":
+        return tr("ai_st_failed")
+      case "skipped":
+        return tr("ai_st_skipped")
+      default:
+        return st
+    }
+  }
+
+  const jobStatusLabel = (st: string): string => {
+    if (st === "running") return tr("ai_job_running")
+    if (st === "finished") return tr("ai_job_finished")
+    if (st === "cancelled") return tr("ai_job_cancelled")
+    return st
+  }
+
   const renderStatus = (row: AutoImportRow) => {
     const st = row.status
     const variant =
@@ -255,7 +339,7 @@ export function AutoImportDialog({
               : "secondary"
     return (
       <div className="space-y-1">
-        <Badge variant={variant}>{st}</Badge>
+        <Badge variant={variant}>{rowStatusLabel(st)}</Badge>
         {row.message && (
           <div className="text-[11px] text-muted-foreground leading-snug max-w-[240px] whitespace-normal">
             {translateServerMessage(row.message, lang)}
@@ -267,7 +351,10 @@ export function AutoImportDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex flex-col sm:max-w-5xl xl:max-w-6xl h-[min(90dvh,60rem)] max-h-[90dvh] overflow-hidden">
+      <DialogContent
+        data-testid="auto-import-dialog"
+        className="flex flex-col sm:max-w-5xl xl:max-w-6xl h-[min(90dvh,60rem)] max-h-[90dvh] overflow-hidden"
+      >
         <form onSubmit={(e) => void handleStart(e)} className="flex min-h-0 flex-1 flex-col gap-3.5">
           <DialogHeader className="shrink-0">
             <DialogTitle>
@@ -320,7 +407,7 @@ export function AutoImportDialog({
               rows={4}
               value={lines}
               onChange={(e) => setLines(e.target.value)}
-              placeholder={"email|pass|2fa\nemail|pass|2fa|socks5://user:pass@host:1080"}
+              placeholder={"email|pass|2fa\nemail|pass|invite_code|cookie\nemail|https://otp.example/read?...|cookie\nemail|https://tempmail.plus/en/?email"}
               className="max-h-36 font-mono text-[13px] leading-relaxed"
               spellCheck={false}
             />
@@ -331,6 +418,14 @@ export function AutoImportDialog({
               <label className="flex items-center gap-2 cursor-pointer">
                 <Checkbox checked={upsert} onCheckedChange={(v) => setUpsert(v === true)} />
                 <span>{tr("opt_ai_upsert")}</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <Checkbox
+                  checked={saveCreds}
+                  onCheckedChange={(v) => setSaveCreds(v === true)}
+                  data-testid="ai-save-creds-checkbox"
+                />
+                <span>{tr("opt_ai_save_creds")}</span>
               </label>
               <label className="flex items-center gap-2 cursor-pointer">
                 <Checkbox checked={httpTest} onCheckedChange={(v) => setHttpTest(v === true)} />
@@ -348,7 +443,7 @@ export function AutoImportDialog({
               )}
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_160px]">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_145px_145px]">
               <div className="grid gap-1.5">
                 <Label>{tr("label_ai_strategy")}</Label>
                 <Select value={proxyMode} onValueChange={(v) => setProxyMode(v as "pool" | "default")}>
@@ -360,6 +455,22 @@ export function AutoImportDialog({
                     <SelectItem value="default">{tr("opt_ai_default")}</SelectItem>
                   </SelectContent>
                 </Select>
+              </div>
+              <div className="grid gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <Label htmlFor="ai-concurrency">{tr("label_ai_concurrency")}</Label>
+                  <InfoHint text={tr("ai_concurrency_hint")} />
+                </div>
+                <Input
+                  id="ai-concurrency"
+                  data-testid="ai-concurrency-input"
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={concurrency}
+                  onChange={(e) => setConcurrency(e.target.value)}
+                  className="h-8.5 text-[13px] font-mono bg-background"
+                />
               </div>
               <div className="grid gap-1.5">
                 <Label htmlFor="ai-timeout">{tr("label_ai_timeout")}</Label>
@@ -385,7 +496,13 @@ export function AutoImportDialog({
           {(job || summaryText) && (
             <div className="shrink-0 text-[13px] text-muted-foreground tabular-nums">
               {job
-                ? `${job.status}: ${job.counts?.succeeded || 0}/${job.counts?.total || 0} OK, ${job.counts?.warning || 0} warn, ${job.counts?.failed || 0} fail`
+                ? tr("ai_summary_line", {
+                    status: jobStatusLabel(job.status),
+                    ok: job.counts?.succeeded || 0,
+                    total: job.counts?.total || 0,
+                    warn: job.counts?.warning || 0,
+                    fail: job.counts?.failed || 0,
+                  })
                 : summaryText}
             </div>
           )}
@@ -419,8 +536,8 @@ export function AutoImportDialog({
                         </div>
                       </TableCell>
                       <TableCell className="px-3.5 py-2.5 whitespace-nowrap">
-                        <Badge variant={row.has_2fa ? "success" : "secondary"}>
-                          {row.has_2fa ? "TOTP" : tr("ai_none")}
+                        <Badge variant={row.has_2fa ? "success" : row.has_email_otp ? "info" : "secondary"}>
+                          {row.has_2fa ? "TOTP" : row.has_email_otp ? "Email OTP" : tr("ai_none")}
                         </Badge>
                       </TableCell>
                       <TableCell className="px-3.5 py-2.5 font-mono text-xs">
@@ -463,13 +580,13 @@ export function AutoImportDialog({
                             </Button>
                           )}
                           {running && row.status === "needs_human" && (
-                            <Button type="button" variant="secondary" size="xs" onClick={() => void handleJobAction("resume")}>
+                            <Button type="button" variant="secondary" size="xs" onClick={() => void handleJobAction("resume", row.index)}>
                               <Play className="size-3" />
                               {tr("btn_ai_resume")}
                             </Button>
                           )}
                           {running && (row.status === "logging_in" || row.status === "needs_human") && (
-                            <Button type="button" variant="outline" size="xs" onClick={() => void handleJobAction("skip")}>
+                            <Button type="button" variant="outline" size="xs" onClick={() => void handleJobAction("skip", row.index)}>
                               <SkipForward className="size-3" />
                               {tr("btn_ai_skip")}
                             </Button>
@@ -490,8 +607,8 @@ export function AutoImportDialog({
                         </div>
                       </TableCell>
                       <TableCell className="px-3.5 py-2.5 whitespace-nowrap">
-                        <Badge variant={it.has_2fa ? "success" : "secondary"}>
-                          {it.has_2fa ? "TOTP" : tr("ai_none")}
+                        <Badge variant={it.has_2fa ? "success" : it.has_email_otp ? "info" : "secondary"}>
+                          {it.has_2fa ? "TOTP" : it.has_email_otp ? "Email OTP" : tr("ai_none")}
                         </Badge>
                       </TableCell>
                       <TableCell className="px-3.5 py-2.5 font-mono text-xs whitespace-nowrap">
@@ -524,8 +641,14 @@ export function AutoImportDialog({
                 {tr("btn_ai_stop")}
               </Button>
             )}
-            <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
-              {tr("btn_close")}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid={running ? "ai-hide-btn" : "ai-close-btn"}
+              onClick={() => onOpenChange(false)}
+            >
+              {running ? tr("btn_ai_hide") : tr("btn_close")}
             </Button>
             <Button type="submit" size="sm" disabled={running || starting || !lines.trim()}>
               {tr("btn_ai_start")}

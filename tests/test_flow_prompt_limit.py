@@ -12,7 +12,7 @@ from pathlib import Path
 from fastapi import HTTPException
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
 
 class Reached(Exception):
@@ -35,7 +35,7 @@ class JsonRequest:
 
 with tempfile.TemporaryDirectory() as home:
     os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home, MUSE2API_KEY="test-only")
-    spec = importlib.util.spec_from_file_location("flow_prompt_candidate", ROOT / "app.py")
+    spec = importlib.util.spec_from_file_location("flow_prompt_candidate", ROOT / "src" / "muse2api" / "app.py")
     app = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = app
     spec.loader.exec_module(app)

@@ -22,6 +22,26 @@ use tauri_plugin_updater::UpdaterExt;
 const DEFAULT_API_PORT: u16 = 18610;
 const DEFAULT_RUST_WORKER_PORT: u16 = 18619;
 const STARTUP_TIMEOUT_SECS: u64 = 40;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+
+fn should_emit_download_progress(
+    last_emit: Option<Instant>,
+    now: Instant,
+    downloaded: u64,
+    total: Option<u64>,
+) -> bool {
+    if total.is_some_and(|t| t > 0 && downloaded >= t) {
+        return true;
+    }
+    match last_emit {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= PROGRESS_EMIT_INTERVAL,
+    }
+}
+
+fn is_external_openable_scheme(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "mailto" | "tel")
+}
 
 #[derive(Clone, Serialize)]
 struct BootStatus {
@@ -188,9 +208,18 @@ fn ensure_api_key(data_dir: &Path) -> Result<String, String> {
     Ok(fresh)
 }
 
+fn is_port_free(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    // Active connect probe catches legacy Windows SO_REUSEADDR listeners where bind alone succeeds.
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+        return false;
+    }
+    TcpListener::bind(addr).is_ok()
+}
+
 fn pick_available_port(preferred: u16, span: u16) -> u16 {
     for candidate in preferred..=preferred.saturating_add(span) {
-        if TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+        if is_port_free(candidate) {
             return candidate;
         }
     }
@@ -263,6 +292,50 @@ fn http_readyz_ok(port: u16) -> bool {
     head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
 }
 
+fn http_upgrade_busy_reason(port: u16, api_key: &str) -> Option<String> {
+    let addr = format!("127.0.0.1:{port}");
+    let Ok(mut stream) = TcpStream::connect_timeout(
+        &addr.parse().unwrap(),
+        Duration::from_millis(500),
+    ) else {
+        // Backend is not reachable (stopped or failed boot), allow update to proceed.
+        return None;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let auth_line = if api_key.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {api_key}\r\n")
+    };
+    let req = format!(
+        "GET /admin/update/preflight HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_line}Connection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return None;
+    }
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return None;
+    };
+    if !(head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")) {
+        return None;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return None;
+    };
+    if val.get("can_upgrade").and_then(|v| v.as_bool()) == Some(false) {
+        let reason = val
+            .get("busy_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Tasks are still running, wait before updating");
+        return Some(reason.to_string());
+    }
+    None
+}
+
 fn read_log_tail(path: &Path, max_lines: usize) -> String {
     let Ok(text) = fs::read_to_string(path) else {
         return String::new();
@@ -279,7 +352,7 @@ fn stop_backend(state: &AppState) {
     };
     // Closing stdin triggers uvicorn's graceful shutdown via backend_entry.py.
     drop(bp.stdin.take());
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
         match bp.child.try_wait() {
             Ok(Some(_)) => return,
@@ -405,6 +478,7 @@ fn start_backend_async(app: AppHandle, state: Arc<AppState>) {
                 .env_remove("MUSE2API_DB_PATH")
                 .env_remove("MUSE2API_RUST_WORKER_URL")
                 .env_remove("MUSE2API_RUST_WORKER_BIN")
+                .env_remove("MUSE2API_WIREMUX_BIN")
                 .env_remove("MUSE2API_WIREPROXY_BIN")
                 .env("MUSE2API_HOME", &state.data_dir)
                 .env("MUSE2API_PROFILE_ROOT", state.data_dir.join("profiles"))
@@ -425,8 +499,8 @@ fn start_backend_async(app: AppHandle, state: Arc<AppState>) {
             if let Some(rust_bin) = resolve_sidecar_binary(&app, "muse-noise-worker") {
                 cmd.env("MUSE2API_RUST_WORKER_BIN", rust_bin);
             }
-            if let Some(wg_bin) = resolve_sidecar_binary(&app, "wireproxy") {
-                cmd.env("MUSE2API_WIREPROXY_BIN", wg_bin);
+            if let Some(wg_bin) = resolve_sidecar_binary(&app, "wiremux") {
+                cmd.env("MUSE2API_WIREMUX_BIN", wg_bin);
             }
 
             #[cfg(windows)]
@@ -574,6 +648,107 @@ fn open_data_dir(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) -> Resu
         .map_err(|e| e.to_string())
 }
 
+fn redact_sensitive_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let mut s = line.to_string();
+        for prefix in [
+            "MUSE2API_KEY=",
+            "MUSE2API_ADMIN_PASSWORD=",
+            "GITHUB_TOKEN=",
+            "PrivateKey =",
+            "PrivateKey=",
+            "Authorization: Bearer ",
+            "x-api-key: ",
+        ] {
+            if let Some(idx) = s.find(prefix) {
+                let mut end = idx + prefix.len();
+                while end < s.len() && s.as_bytes()[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                let tail = &s[end..];
+                let stop = tail
+                    .find(|c: char| c.is_whitespace() || c == ';' || c == '"' || c == '\'')
+                    .unwrap_or(tail.len());
+                s.replace_range(end..end + stop, "[REDACTED]");
+            }
+        }
+        for key in ["hatch_sess=", "hatch_vml=", "m2a_"] {
+            let mut search_from = 0usize;
+            while let Some(rel) = s[search_from..].find(key) {
+                let idx = search_from + rel;
+                let end = idx + key.len();
+                let tail = &s[end..];
+                let stop = tail
+                    .find(|c: char| c.is_whitespace() || c == ';' || c == '"' || c == '\'' || c == ',')
+                    .unwrap_or(tail.len());
+                s.replace_range(end..end + stop, "[REDACTED]");
+                search_from = end + "[REDACTED]".len();
+            }
+        }
+        // Mask proxy credentials like http://user:pass@host or socks5://user:pass@host
+        for scheme in ["http://", "https://", "socks5://", "socks5h://"] {
+            let mut search_from = 0usize;
+            while let Some(rel) = s[search_from..].find(scheme) {
+                let start = search_from + rel + scheme.len();
+                let tail = &s[start..];
+                let end_url = tail
+                    .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ')')
+                    .unwrap_or(tail.len());
+                let authority = &tail[..end_url];
+                let host_part = authority.split('/').next().unwrap_or(authority);
+                if let Some(at_pos) = host_part.find('@') {
+                    if host_part[..at_pos].contains(':') {
+                        s.replace_range(start..start + at_pos, "[REDACTED]");
+                        search_from = start + "[REDACTED]".len();
+                        continue;
+                    }
+                }
+                search_from = start;
+            }
+        }
+        out.push_str(&s);
+        out.push('\n');
+    }
+    out
+}
+
+#[tauri::command]
+fn copy_diagnostic_report(app: AppHandle, state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
+    let status = state
+        .status
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| BootStatus {
+            phase: "unknown".to_string(),
+            message: String::new(),
+            port: DEFAULT_API_PORT,
+            error: None,
+        });
+    let log_tail = fs::read_to_string(&state.log_path)
+        .map(|txt| {
+            let lines: Vec<&str> = txt.lines().collect();
+            let start = lines.len().saturating_sub(60);
+            lines[start..].join("\n")
+        })
+        .unwrap_or_else(|_| "(desktop.log not found)".to_string());
+
+    let raw = format!(
+        "Muse2API Desktop Diagnostic Report\nVersion: {}\nOS: {} ({})\nPort: {}\nPhase: {}\nMessage: {}\nError: {}\n\nRecent desktop.log (last 60 lines):\n{}",
+        app.package_info().version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        status.port,
+        status.phase,
+        status.message,
+        status.error.as_deref().unwrap_or("(none)"),
+        log_tail,
+    );
+    let safe = redact_sensitive_text(&raw);
+    let _ = app.clipboard().write_text(safe.clone());
+    Ok(safe)
+}
+
 #[tauri::command]
 async fn desktop_check_update(app: AppHandle) -> Result<DesktopUpdateInfo, String> {
     let current_version = app.package_info().version.to_string();
@@ -613,6 +788,24 @@ async fn desktop_install_update(
     }
     let _update_guard = ResetBool(&state.updating);
 
+    let pre_port = state.current_port();
+    let pre_key = state.current_api_key();
+    if let Ok(Some(reason)) =
+        tauri::async_runtime::spawn_blocking(move || http_upgrade_busy_reason(pre_port, &pre_key))
+            .await
+    {
+        return Err(reason);
+    }
+
+    let _ = app.emit(
+        "desktop-update-progress",
+        DesktopUpdateProgress {
+            phase: "downloading".to_string(),
+            downloaded: 0,
+            total: None,
+        },
+    );
+
     let updater = app
         .updater()
         .map_err(|e| format!("Updater unavailable: {e}"))?;
@@ -624,48 +817,97 @@ async fn desktop_install_update(
         return Err("No update available".to_string());
     };
 
+    // Throttle progress IPC events to avoid flooding WKWebView/WebView2 on every chunk.
+    let progress_state = Arc::new(Mutex::new((0u64, None::<u64>, None::<Instant>)));
+    let progress_cb_state = progress_state.clone();
+    let progress_finish_state = progress_state.clone();
     let progress_app = app.clone();
-    let downloaded = Arc::new(Mutex::new(0u64));
-    let downloaded_cb = downloaded.clone();
+    let finish_app = app.clone();
 
     // Download and verify Ed25519 signature while the local backend stays running.
     let bytes = update
         .download(
             move |chunk_len, content_len| {
-                let mut total_dl = 0u64;
-                if let Ok(mut guard) = downloaded_cb.lock() {
-                    *guard = guard.saturating_add(chunk_len as u64);
-                    total_dl = *guard;
+                let now = Instant::now();
+                let emit_snapshot = progress_cb_state.lock().ok().and_then(|mut guard| {
+                    guard.0 = guard.0.saturating_add(chunk_len as u64);
+                    if content_len.is_some() {
+                        guard.1 = content_len;
+                    }
+                    let total_dl = guard.0;
+                    let total_len = guard.1;
+                    if should_emit_download_progress(guard.2, now, total_dl, total_len) {
+                        guard.2 = Some(now);
+                        Some((total_dl, total_len))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((total_dl, total_len)) = emit_snapshot {
+                    let _ = progress_app.emit(
+                        "desktop-update-progress",
+                        DesktopUpdateProgress {
+                            phase: "downloading".to_string(),
+                            downloaded: total_dl,
+                            total: total_len,
+                        },
+                    );
                 }
-                let _ = progress_app.emit(
-                    "desktop-update-progress",
-                    DesktopUpdateProgress {
-                        phase: "downloading".to_string(),
-                        downloaded: total_dl,
-                        total: content_len,
-                    },
-                );
             },
-            || {},
+            move || {
+                if let Ok(guard) = progress_finish_state.lock() {
+                    let _ = finish_app.emit(
+                        "desktop-update-progress",
+                        DesktopUpdateProgress {
+                            phase: "downloading".to_string(),
+                            downloaded: guard.0,
+                            total: guard.1,
+                        },
+                    );
+                }
+            },
         )
         .await
         .map_err(|e| format!("Download update failed: {e}"))?;
+
+    let (final_downloaded, final_total) = progress_state
+        .lock()
+        .map(|g| (g.0, g.1))
+        .unwrap_or((bytes.len() as u64, Some(bytes.len() as u64)));
 
     let _ = app.emit(
         "desktop-update-progress",
         DesktopUpdateProgress {
             phase: "installing".to_string(),
-            downloaded: 0,
-            total: None,
+            downloaded: final_downloaded,
+            total: final_total,
         },
     );
 
-    // Stop child sidecars only after signature verification succeeds.
-    stop_backend(state.inner());
+    // Stop child sidecars and unpack the update off Tokio async workers.
+    let install_state = state.inner().clone();
+    let install_result: Result<(), String> = match tauri::async_runtime::spawn_blocking(move || {
+        let port = install_state.current_port();
+        let api_key = install_state.current_api_key();
+        if let Some(reason) = http_upgrade_busy_reason(port, &api_key) {
+            return Err(reason);
+        }
+        stop_backend(&install_state);
+        update
+            .install(&bytes)
+            .map_err(|e| format!("Install update failed: {e}"))
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => Err(format!("Install task failed: {e}")),
+    };
 
-    if let Err(e) = update.install(&bytes) {
-        start_backend_async(app.clone(), state.inner().clone());
-        return Err(format!("Install update failed: {e}"));
+    if let Err(err) = install_result {
+        if state.process.lock().map(|g| g.is_none()).unwrap_or(true) {
+            start_backend_async(app.clone(), state.inner().clone());
+        }
+        return Err(err);
     }
 
     app.restart();
@@ -683,6 +925,7 @@ pub fn run() {
             get_boot_status,
             restart_backend,
             open_data_dir,
+            copy_diagnostic_report,
             desktop_check_update,
             desktop_install_update
         ])
@@ -851,7 +1094,9 @@ pub fn run() {
                 if is_local {
                     NewWindowResponse::Allow
                 } else {
-                    let _ = opener_handle.opener().open_url(url.as_str(), None::<&str>);
+                    if is_external_openable_scheme(url.scheme()) {
+                        let _ = opener_handle.opener().open_url(url.as_str(), None::<&str>);
+                    }
                     NewWindowResponse::Deny
                 }
             })
@@ -912,4 +1157,78 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_external_openable_scheme, is_port_free, pick_available_port, redact_sensitive_text,
+        should_emit_download_progress, PROGRESS_EMIT_INTERVAL,
+    };
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn redact_strips_secrets_and_preserves_plain_urls() {
+        let sample = concat!(
+            "MUSE2API_KEY=m2a_supersecret12345\n",
+            "Cookie: hatch_sess=sess_abc; hatch_vml=vml_xyz\n",
+            "PrivateKey = AABBCCDDEEFF=\n",
+            "proxy=socks5://alice:pw123@203.0.113.5:1080\n",
+            "safe=https://example.com:8080/users/alice@example.com\n"
+        );
+        let clean = redact_sensitive_text(sample);
+        assert!(!clean.contains("supersecret12345"));
+        assert!(!clean.contains("sess_abc"));
+        assert!(!clean.contains("vml_xyz"));
+        assert!(!clean.contains("AABBCCDDEEFF"));
+        assert!(!clean.contains("alice:pw123"));
+        assert!(clean.contains("203.0.113.5:1080"));
+        assert!(clean.contains("https://example.com:8080/users/alice@example.com"));
+    }
+
+    #[test]
+    fn download_progress_throttle_allows_first_interval_and_completion() {
+        let start = Instant::now();
+        assert!(should_emit_download_progress(None, start, 1024, Some(10_000)));
+        assert!(!should_emit_download_progress(
+            Some(start),
+            start + Duration::from_millis(20),
+            2048,
+            Some(10_000),
+        ));
+        assert!(should_emit_download_progress(
+            Some(start),
+            start + PROGRESS_EMIT_INTERVAL,
+            4096,
+            Some(10_000),
+        ));
+        assert!(should_emit_download_progress(
+            Some(start),
+            start + Duration::from_millis(10),
+            10_000,
+            Some(10_000),
+        ));
+    }
+
+    #[test]
+    fn external_openable_scheme_filters_non_web_urls() {
+        assert!(is_external_openable_scheme("https"));
+        assert!(is_external_openable_scheme("http"));
+        assert!(is_external_openable_scheme("mailto"));
+        assert!(is_external_openable_scheme("tel"));
+        assert!(!is_external_openable_scheme("about"));
+        assert!(!is_external_openable_scheme("javascript"));
+        assert!(!is_external_openable_scheme("file"));
+    }
+
+    #[test]
+    fn pick_available_port_skips_active_listener() {
+        let occupied = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let busy_port = occupied.local_addr().expect("local addr").port();
+        assert!(!is_port_free(busy_port));
+        let picked = pick_available_port(busy_port, 10);
+        assert_ne!(picked, busy_port);
+        drop(occupied);
+    }
 }

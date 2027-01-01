@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 FLIGHT_OK = (
@@ -23,7 +24,7 @@ FLIGHT_OK = (
 
 with tempfile.TemporaryDirectory() as home:
     os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home, MUSE2API_KEY="test-only")
-    spec = importlib.util.spec_from_file_location("quota_http_candidate", ROOT / "app.py")
+    spec = importlib.util.spec_from_file_location("quota_http_candidate", ROOT / "src" / "muse2api" / "app.py")
     app = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = app
     spec.loader.exec_module(app)
@@ -59,7 +60,7 @@ with tempfile.TemporaryDirectory() as home:
 
     app.MuseEngine._SUBSCRIPTION_ACTION_ID = "deadbeef"
     app.MuseEngine._SUBSCRIPTION_ACTION_DISCOVERED_AT = None
-    with patch.object(app.engine_mod if hasattr(app, "engine_mod") else sys.modules["engine"],
+    with patch.object(app.engine_mod if hasattr(app, "engine_mod") else sys.modules["muse2api.engine"],
                       "_muse_http_request", side_effect=fake_http):
         res = app.MuseEngine.fetch_quota_http({"hatch_sess": "fixture"})
     assert res["ok"] is True and res["quota"]["weekly_reset_at"] == 1798566242
@@ -78,8 +79,8 @@ with tempfile.TemporaryDirectory() as home:
     # 4. Cooldown reason summarization & widget tag stripping (clean English, zero CJK)
     acc = app.store.add_account({"hatch_sess": "s1"}, "acc-1")
     noisy = (
-        "\u8d26\u53f7\u89c6\u9891/\u5a92\u4f53\u989d\u5ea6\u5df2\u8017\u5c3d: \u8fd9\u6b21\u751f\u6210\u5931\u8d25\uff0c\u6ca1\u6709\u4ea7\u51fa\u89c6\u9891\u6587\u4ef6\uff1a\u8fd1 7 \u5929\u7684\u89c6\u9891\u751f\u6210\u989d\u5ea6\u5df2\u8fbe\u4e0a\u9650\u3002"
-        "\u6211\u6ca1\u6709\u6539\u52a8\u89c4\u683c\u6216\u7ed5\u8fc7\u9650\u5236\u91cd\u8bd5 [[hatch_widget:foo_bar]]"
+        "账号视频/媒体额度已耗尽: 这次生成失败，没有产出视频文件：近 7 天的视频生成额度已达上限。"
+        "我没有改动规格或绕过限制重试 [[hatch_widget:foo_bar]]"
     )
     app.store.mark_video_cooldown(acc["id"], noisy, mode="quota")
     saved = app.store.get_account(acc["id"])

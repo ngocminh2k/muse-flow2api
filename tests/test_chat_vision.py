@@ -14,12 +14,13 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 HOME = tempfile.TemporaryDirectory(prefix="muse-chat-vision-test-")
 os.environ.update(MUSE2API_HOME=HOME.name, MUSE2API_PROFILE_ROOT=HOME.name,
                   MUSE2API_KEY="vision-test-key", MUSE2API_AUTO_UPDATE="0")
-import app  # noqa: E402
-import engine as engine_module  # noqa: E402
+from muse2api import app  # noqa: E402
+from muse2api import engine as engine_module  # noqa: E402
 
 PNG = base64.b64encode(b"\x89PNG\r\n\x1a\nfixture").decode()
 DATA_URL = "data:image/png;base64," + PNG
@@ -99,7 +100,7 @@ class ChatImageExtractionTests(unittest.TestCase):
         messages = app._responses_messages(req)
         self.assertEqual(app.chat_images(messages), [DATA_URL, HTTP_URL])
         # Placeholders keep the text history coherent for images not re-sent.
-        self.assertIn("[image]", app._content_text(messages[0].content))
+        self.assertIn("[Image]", app._content_text(messages[0].content))
 
     def test_ignores_non_user_and_malformed_items(self):
         messages = [
@@ -171,13 +172,13 @@ class ChatVisionEndpointTests(unittest.TestCase):
         self.assertEqual(self.calls[0]["prompt"], "hello")
 
     def test_data_url_is_uploaded_and_prompt_keeps_placeholder(self):
-        content = [{"type": "text", "text": "\u8fd9\u5f20\u56fe\u91cc\u6709\u4ec0\u4e48\uff1f"},
+        content = [{"type": "text", "text": "这张图里有什么？"},
                    {"type": "image_url", "image_url": {"url": DATA_URL}}]
         res = self._post("/v1/chat/completions", self._payload(content))
         self.assertEqual(res["status"], 200, res["body"])
         self.assertEqual(self.calls[0]["images"], [DATA_URL])
-        self.assertIn("[image]", self.calls[0]["prompt"])
-        self.assertIn("\u8fd9\u5f20\u56fe\u91cc\u6709\u4ec0\u4e48\uff1f", self.calls[0]["prompt"])
+        self.assertIn("[Image]", self.calls[0]["prompt"])
+        self.assertIn("这张图里有什么？", self.calls[0]["prompt"])
 
     def test_http_url_is_downloaded_and_normalized(self):
         with patch.object(app.engine, "_normalize_image",
@@ -189,7 +190,7 @@ class ChatVisionEndpointTests(unittest.TestCase):
         self.assertEqual(self.calls[0]["images"], ["data:image/png;base64,aGVsbG8="])
 
     def test_streaming_call_receives_images(self):
-        content = [{"type": "text", "text": "\u770b\u770b"},
+        content = [{"type": "text", "text": "看看"},
                    {"type": "image_url", "image_url": {"url": DATA_URL}}]
         res = self._post("/v1/chat/completions", self._payload(content, stream=True))
         self.assertEqual(res["status"], 200, res["body"])
@@ -200,7 +201,7 @@ class ChatVisionEndpointTests(unittest.TestCase):
     def test_responses_api_input_image_reaches_upload(self):
         res = self._post("/v1/responses", {
             "input": [{"role": "user", "content": [
-                {"type": "input_text", "text": "\u63cf\u8ff0\u4e00\u4e0b"},
+                {"type": "input_text", "text": "描述一下"},
                 {"type": "input_image", "image_url": DATA_URL}]}]})
         self.assertEqual(res["status"], 200, res["body"])
         self.assertEqual(self.calls[0]["images"], [DATA_URL])

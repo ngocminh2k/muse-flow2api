@@ -6,6 +6,8 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
@@ -28,6 +30,16 @@ interface FlowSettings {
   accept_terms: boolean
 }
 
+interface FlowConfig {
+  max_concurrency: number
+  max_per_profile: number
+  max_queue: number
+  active_total: number
+  waiting: number
+  bridge_online: boolean
+  applied_live?: boolean
+}
+
 const SWITCHES = [
   { key: "remove_logo", label: "flow_remove_logo_label", desc: "flow_remove_logo_desc" },
   { key: "accept_terms", label: "flow_accept_terms_label", desc: "flow_accept_terms_desc" },
@@ -48,6 +60,12 @@ export function FlowAccountsCard({ api, lang, tr }: FlowAccountsCardProps) {
   const [settings, setSettings] = useState<FlowSettings | null>(null)
   const [savingSettings, setSavingSettings] = useState(false)
   const settingsSeq = useRef(0)
+  const [flowConfig, setFlowConfig] = useState<FlowConfig | null>(null)
+  const [maxConcDraft, setMaxConcDraft] = useState("")
+  const [perProfileDraft, setPerProfileDraft] = useState("")
+  const [savingConfig, setSavingConfig] = useState(false)
+  const configSeq = useRef(0)
+  const configDirtyRef = useRef(false)
 
   const request = useCallback(
     async (body?: { selected: string[] }) => {
@@ -70,6 +88,37 @@ export function FlowAccountsCard({ api, lang, tr }: FlowAccountsCardProps) {
     [api]
   )
 
+  const requestConfig = useCallback(
+    async (body?: { max_concurrency?: number; max_per_profile?: number }) => {
+      const mine = ++configSeq.current
+      const res = await api<FlowConfig>("/admin/flow/config", body ? { method: "PUT", body } : {})
+      if (mine !== configSeq.current) return res
+      setFlowConfig(res)
+      if (body || !configDirtyRef.current) {
+        setMaxConcDraft(String(res.max_concurrency))
+        setPerProfileDraft(String(res.max_per_profile))
+        configDirtyRef.current = false
+      }
+      return res
+    },
+    [api]
+  )
+
+  const saveConfig = async () => {
+    const mc = Number.parseInt(maxConcDraft, 10)
+    const mp = Number.parseInt(perProfileDraft, 10)
+    if (!Number.isInteger(mc) || mc < 1 || mc > 32 || !Number.isInteger(mp) || mp < 1 || mp > 16) return
+    setSavingConfig(true)
+    try {
+      const res = await requestConfig({ max_concurrency: mc, max_per_profile: mp })
+      toast.success(tr(res?.applied_live ? "flow_config_saved" : "flow_config_saved_offline"))
+    } catch (err) {
+      toast.error(err instanceof Error ? translateServerMessage(err.message, lang) : "Error")
+    } finally {
+      setSavingConfig(false)
+    }
+  }
+
   const saveSetting = async (body: Partial<FlowSettings>) => {
     setSavingSettings(true)
     try {
@@ -83,11 +132,12 @@ export function FlowAccountsCard({ api, lang, tr }: FlowAccountsCardProps) {
 
   const refresh = useCallback(() => {
     requestSettings().catch(() => setSettings(null)) // unknown: the switches are disabled
+    requestConfig().catch(() => setFlowConfig(null))
     request().catch((err) => {
       setProfiles(null) // never show a stale list
       setError(err instanceof Error ? err.message : "Error")
     })
-  }, [request, requestSettings])
+  }, [request, requestConfig, requestSettings])
 
   const checkCredits = async () => {
     setCheckingCredits(true)
@@ -210,6 +260,82 @@ export function FlowAccountsCard({ api, lang, tr }: FlowAccountsCardProps) {
             />
           </div>
         ))}
+        <div className="flex flex-wrap items-end justify-between gap-3 rounded-lg border bg-muted/20 p-3">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2 font-medium">
+              <span>{tr("flow_concurrency_label")}</span>
+              {flowConfig && (
+                <Badge
+                  variant={flowConfig.bridge_online ? "success" : "secondary"}
+                  className="font-mono text-[10px] px-1.5 py-0"
+                >
+                  {flowConfig.active_total}/{flowConfig.max_concurrency}
+                </Badge>
+              )}
+            </div>
+            <p className="text-[11px] text-muted-foreground leading-relaxed">{tr("flow_concurrency_desc")}</p>
+          </div>
+          <div className="flex items-end gap-2">
+            <div className="space-y-1">
+              <Label htmlFor="flow-max-concurrency" className="text-[11px]">
+                {tr("flow_max_concurrency_label")}
+              </Label>
+              <Input
+                id="flow-max-concurrency"
+                type="number"
+                min={1}
+                max={32}
+                value={maxConcDraft}
+                disabled={!flowConfig || savingConfig}
+                onChange={(e) => {
+                  configDirtyRef.current = true
+                  setMaxConcDraft(e.target.value)
+                }}
+                className="h-7 w-20 font-mono text-xs"
+                data-testid="flow-max-concurrency-input"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="flow-max-per-profile" className="text-[11px]">
+                {tr("flow_max_per_profile_label")}
+              </Label>
+              <Input
+                id="flow-max-per-profile"
+                type="number"
+                min={1}
+                max={16}
+                value={perProfileDraft}
+                disabled={!flowConfig || savingConfig}
+                onChange={(e) => {
+                  configDirtyRef.current = true
+                  setPerProfileDraft(e.target.value)
+                }}
+                className="h-7 w-20 font-mono text-xs"
+                data-testid="flow-max-per-profile-input"
+              />
+            </div>
+            <Button
+              type="button"
+              size="xs"
+              disabled={
+                !flowConfig ||
+                savingConfig ||
+                (Number.parseInt(maxConcDraft, 10) === flowConfig.max_concurrency &&
+                  Number.parseInt(perProfileDraft, 10) === flowConfig.max_per_profile) ||
+                !Number.isInteger(Number.parseInt(maxConcDraft, 10)) ||
+                Number.parseInt(maxConcDraft, 10) < 1 ||
+                Number.parseInt(maxConcDraft, 10) > 32 ||
+                !Number.isInteger(Number.parseInt(perProfileDraft, 10)) ||
+                Number.parseInt(perProfileDraft, 10) < 1 ||
+                Number.parseInt(perProfileDraft, 10) > 16
+              }
+              onClick={() => void saveConfig()}
+              data-testid="flow-config-apply"
+            >
+              {tr("flow_config_apply")}
+            </Button>
+          </div>
+        </div>
       </CardContent>
     </Card>
   )

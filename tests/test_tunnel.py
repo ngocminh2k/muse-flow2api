@@ -18,9 +18,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-import tunnel  # noqa: E402
+from muse2api import tunnel  # noqa: E402
 
 
 def _make_fake_cert_pem(zone_id: str = "z1234567890", account_id: str = "a1234567890") -> str:
@@ -503,9 +504,9 @@ class TunnelAsgiGuardTests(unittest.TestCase):
                 MUSE2API_PUBLIC_BASE="",
             )
             try:
-                for name in ("config", "store", "engine", "cdp", "tunnel"):
+                for name in ("muse2api.config", "muse2api.store", "muse2api.engine", "muse2api.cdp", "muse2api.tunnel"):
                     sys.modules.pop(name, None)
-                spec = importlib.util.spec_from_file_location("tunnel_asgi_target", ROOT / "app.py")
+                spec = importlib.util.spec_from_file_location("tunnel_asgi_target", ROOT / "src" / "muse2api" / "app.py")
                 mod = importlib.util.module_from_spec(spec)
                 sys.modules[spec.name] = mod
                 spec.loader.exec_module(mod)
@@ -545,7 +546,7 @@ class TunnelAsgiGuardTests(unittest.TestCase):
                     "https://bright-fox-9.trycloudflare.com/v1/media/clip.mp4",
                 )
 
-                for blocked_path in ("/", "/admin", "/admin/status", "/admin/apikey", "/admin/tunnel", "/v1/../admin", "//admin", "/guided-login/abc"):
+                for blocked_path in ("/", "/admin", "/admin/status", "/admin/apikey", "/admin/tunnel", "/v1/../admin", "/mcp/../admin", "/mcp/extra", "//admin", "/guided-login/abc"):
                     st, _ = await _asgi_http(app, "GET", blocked_path, headers=cf_hdr)
                     self.assertEqual(st, 403, f"Expected 403 for tunneled {blocked_path}, got {st}")
 
@@ -555,6 +556,20 @@ class TunnelAsgiGuardTests(unittest.TestCase):
                 for ok_path in ("/healthz", "/readyz", "/v1/models"):
                     st, _ = await _asgi_http(app, "GET", ok_path, headers=cf_hdr)
                     self.assertEqual(st, 200, f"Expected 200 for tunneled {ok_path}, got {st}")
+
+                mcp_payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+                st, body = await _asgi_http(app, "POST", "/mcp", headers=cf_hdr, body=mcp_payload)
+                self.assertEqual(st, 200, f"Expected 200 for authenticated tunneled /mcp, got {st}")
+                self.assertIn("muse_generate_image", body.decode("utf-8"))
+
+                st, _ = await _asgi_http(
+                    app,
+                    "POST",
+                    "/mcp",
+                    headers={"cf-connecting-ip": "198.51.100.22", "host": "bright-fox-9.trycloudflare.com"},
+                    body=mcp_payload,
+                )
+                self.assertEqual(st, 401, f"Expected 401 for unauthenticated tunneled /mcp, got {st}")
 
                 st, _ = await _asgi_http(app, "GET", "/admin/tunnel", headers={**auth_hdr, "host": "127.0.0.1:18610"})
                 self.assertEqual(st, 200)

@@ -1,5 +1,5 @@
 import { useRef, useState } from "react"
-import { Upload } from "lucide-react"
+import { ShieldCheck, Upload } from "lucide-react"
 import { toast } from "sonner"
 import { InfoHint } from "@/components/InfoHint"
 import { Badge } from "@/components/ui/badge"
@@ -17,6 +17,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
+import { usePersistedState } from "@/lib/storage"
 import type { Lang, ProxyPoolResponse } from "@/lib/types"
 
 interface AddProxyDialogProps {
@@ -28,6 +29,7 @@ interface AddProxyDialogProps {
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
   onOpenChange: (open: boolean) => void
   onApplied: (payload: ProxyPoolResponse) => void
+  onOpenVpnConnect?: (provider?: "surfshark" | "proton") => void
 }
 
 export function AddProxyDialog({
@@ -39,8 +41,13 @@ export function AddProxyDialog({
   tr,
   onOpenChange,
   onApplied,
+  onOpenVpnConnect,
 }: AddProxyDialogProps) {
-  const [tab, setTab] = useState<"wg" | "url">("wg")
+  const [tab, setTab] = usePersistedState<"wg" | "url">(
+    "muse2api_add_proxy_tab",
+    "wg",
+    (v): v is "wg" | "url" => v === "wg" || v === "url"
+  )
   const [wgFiles, setWgFiles] = useState<File[]>([])
   const [wgText, setWgText] = useState("")
   const [wgName, setWgName] = useState("")
@@ -158,6 +165,25 @@ export function AddProxyDialog({
 
           <TabsContent value="wg">
             <form onSubmit={(e) => void handleAddWg(e)} className="grid gap-4 pt-2">
+              {onOpenVpnConnect && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-primary/5 px-3 py-2 text-xs">
+                  <div className="flex items-center gap-2 text-muted-foreground">
+                    <ShieldCheck className="size-4 text-primary shrink-0" />
+                    <span>{tr("wg_vpn_callout")}</span>
+                  </div>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => {
+                      onOpenChange(false)
+                      onOpenVpnConnect("surfshark")
+                    }}
+                  >
+                    {tr("btn_connect_vpn_short")}
+                  </Button>
+                </div>
+              )}
               <div className="flex items-center gap-2">
                 <input
                   ref={fileRef}

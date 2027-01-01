@@ -6,8 +6,11 @@ import {
   ArrowUp,
   CheckCircle2,
   Clock,
+  Copy,
   Cpu,
+  Download,
   ExternalLink,
+  Eye,
   Flame,
   Layers,
   Play,
@@ -20,6 +23,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 import type { ConfirmState } from "@/components/ConfirmDialog"
+import type { MediaPreviewItem } from "@/components/dialogs/MediaPreviewDialog"
 import { PaginationBar } from "@/components/PaginationBar"
 import { StatCard } from "@/components/StatCard"
 import { Badge } from "@/components/ui/badge"
@@ -27,18 +31,58 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
-import type { Account, AdminQueueResponse, Lang, TaskItem } from "@/lib/types"
-import { fmtBytes, fmtTime } from "@/lib/utils"
+import { usePersistedState } from "@/lib/storage"
+import type { Account, AdminQueueResponse, Lang, TaskItem, TasksResponse, TaskStats } from "@/lib/types"
+import { copyToClipboard, fmtBytes, fmtTime } from "@/lib/utils"
+
+function maskProxyServer(server?: string | null): string {
+  if (!server) return ""
+  return server.replace(/\/\/[^/@]+@/, "//***@")
+}
+
+function formatTaskErrorReport(
+  item: TaskItem,
+  acc: Account | undefined,
+  lang: Lang,
+  tr: (key: TextKey, vars?: Record<string, string | number>) => string
+): string {
+  const errText = translateServerMessage(item.error, lang)
+  const rawErr = (item.error || "").trim()
+  const netLabel = acc ? (acc.proxy?.server ? maskProxyServer(acc.proxy.server) : tr("proxy_default")) : "unknown"
+  const quotaPct =
+    acc?.quota?.found && acc.quota.weekly_used_pct != null ? `, Quota: ${acc.quota.weekly_used_pct}%` : ""
+  const elapsed = item.total_elapsed != null ? ` (${Number(item.total_elapsed).toFixed(1)}s)` : ""
+  const lines = [
+    `Task: ${item.id} (${item.kind || "unknown"})`,
+    `Account: ${acc ? `${acc.label} (${acc.id})` : item.account || "unknown"}, #${item.attempt || 1}`,
+    `Network: ${netLabel}${quotaPct}`,
+    `Time: ${fmtTime(item.created_at)}${elapsed}`,
+  ]
+  if (item.prompt) {
+    const cleanPrompt = item.prompt.replace(/\s+/g, " ").trim()
+    lines.push(`Prompt: ${cleanPrompt.length > 180 ? `${cleanPrompt.slice(0, 180)}...` : cleanPrompt}`)
+  }
+  lines.push(`Error: ${errText}`)
+  if (rawErr && rawErr !== errText) {
+    lines.push(`Raw: ${rawErr}`)
+  }
+  return lines.join("\n")
+}
 
 interface TasksTabProps {
-  tasks: TaskItem[]
   accounts: Account[]
+  isActive?: boolean
+  refreshTick?: number
+  searchOverride?: string | null
+  onSearchOverrideConsumed?: () => void
+  onTasksLoaded?: (items: TaskItem[]) => void
   lang: Lang
   api: ApiFn
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
-  onRefresh: () => Promise<void> | void
+  onPreview?: (item: MediaPreviewItem) => void
   onConfirm: (cfg: ConfirmState) => void
 }
 
@@ -57,19 +101,127 @@ function taskSource(item: TaskItem): "flow" | "muse" {
   return "muse"
 }
 
-export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm }: TasksTabProps) {
-  const [search, setSearch] = useState("")
-  const [statusFilter, setStatusFilter] = useState("all")
-  const [kindFilter, setKindFilter] = useState("all")
-  const [sourceFilter, setSourceFilter] = useState("all")
-  const [dateFrom, setDateFrom] = useState("")
-  const [dateTo, setDateTo] = useState("")
-  const [sortDesc, setSortDesc] = useState(true)
+const EMPTY_STATS: TaskStats = { total: 0, succeeded: 0, processing: 0, queued: 0, failed: 0 }
+
+export function TasksTab({
+  accounts,
+  isActive = true,
+  refreshTick = 0,
+  searchOverride,
+  onSearchOverrideConsumed,
+  onTasksLoaded,
+  lang,
+  api,
+  tr,
+  onPreview,
+  onConfirm,
+}: TasksTabProps) {
+  const [search, setSearch] = usePersistedState<string>(
+    "muse2api_tasks_search",
+    "",
+    (v): v is string => typeof v === "string"
+  )
+  const [debouncedSearch, setDebouncedSearch] = useState(search)
+  const [statusFilter, setStatusFilter] = usePersistedState<string>(
+    "muse2api_tasks_status",
+    "all",
+    (v): v is string =>
+      typeof v === "string" && ["all", "succeeded", "processing", "queued", "failed"].includes(v)
+  )
+  const [kindFilter, setKindFilter] = usePersistedState<string>(
+    "muse2api_tasks_kind",
+    "all",
+    (v): v is string => typeof v === "string" && ["all", "video", "image"].includes(v)
+  )
+  const [sourceFilter, setSourceFilter] = usePersistedState<string>(
+    "muse2api_tasks_source",
+    "all",
+    (v): v is string => typeof v === "string" && ["all", "flow", "muse"].includes(v)
+  )
+  const [dateFrom, setDateFrom] = usePersistedState<string>(
+    "muse2api_tasks_from",
+    "",
+    (v): v is string => typeof v === "string"
+  )
+  const [dateTo, setDateTo] = usePersistedState<string>(
+    "muse2api_tasks_to",
+    "",
+    (v): v is string => typeof v === "string"
+  )
+  const [sortDesc, setSortDesc] = usePersistedState<boolean>(
+    "muse2api_tasks_sort_desc",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
   const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(20)
+  const [pageSize, setPageSize] = usePersistedState<number>(
+    "muse2api_tasks_page_size",
+    20,
+    (v): v is number => typeof v === "number" && [10, 20, 50, 100].includes(v)
+  )
+  const [tasks, setTasks] = useState<TaskItem[]>([])
+  const [serverPaged, setServerPaged] = useState(false)
+  const [serverStats, setServerStats] = useState<TaskStats>(EMPTY_STATS)
+  const [serverFiltered, setServerFiltered] = useState(0)
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000)
+  const [expandedPrompts, setExpandedPrompts] = useState<Set<string>>(new Set())
   const [queueData, setQueueData] = useState<AdminQueueResponse | null>(null)
   const prevActiveCountRef = useRef(0)
+  const reqSeqRef = useRef(0)
+
+  useEffect(() => {
+    if (searchOverride) {
+      setSearch(searchOverride)
+      setDebouncedSearch(searchOverride)
+      setPage(1)
+      onSearchOverrideConsumed?.()
+    }
+  }, [searchOverride, onSearchOverrideConsumed, setSearch])
+
+  useEffect(() => {
+    if (search === debouncedSearch) return
+    const id = window.setTimeout(() => {
+      setDebouncedSearch(search)
+      setPage(1)
+    }, 250)
+    return () => window.clearTimeout(id)
+  }, [search, debouncedSearch])
+
+  const fetchTasks = useCallback(async () => {
+    const seq = ++reqSeqRef.current
+    const params = new URLSearchParams()
+    params.set("limit", String(pageSize))
+    params.set("offset", String((page - 1) * pageSize))
+    params.set("sort", sortDesc ? "desc" : "asc")
+    if (debouncedSearch.trim()) params.set("q", debouncedSearch.trim())
+    if (statusFilter !== "all") params.set("status", statusFilter)
+    if (kindFilter !== "all") params.set("kind", kindFilter)
+    if (sourceFilter !== "all") params.set("source", sourceFilter)
+    if (dateFrom) {
+      const ts = new Date(`${dateFrom}T00:00:00`).getTime() / 1000
+      if (Number.isFinite(ts)) params.set("from_ts", String(ts))
+    }
+    if (dateTo) {
+      const ts = new Date(`${dateTo}T23:59:59`).getTime() / 1000
+      if (Number.isFinite(ts)) params.set("to_ts", String(ts))
+    }
+    try {
+      const d = await api<TasksResponse>(`/admin/tasks?${params.toString()}`)
+      if (seq !== reqSeqRef.current) return
+      const list = Array.isArray(d.tasks) ? d.tasks : []
+      setTasks(list)
+      onTasksLoaded?.(list)
+      if (typeof d.total === "number" && d.stats) {
+        setServerPaged(true)
+        setServerStats(d.stats)
+        setServerFiltered(typeof d.filtered === "number" ? d.filtered : d.total)
+      } else {
+        setServerPaged(false)
+      }
+    } catch {
+      // Ignore
+    }
+  }, [api, page, pageSize, sortDesc, debouncedSearch, statusFilter, kindFilter, sourceFilter, dateFrom, dateTo, onTasksLoaded])
 
   const loadQueue = useCallback(async () => {
     try {
@@ -77,31 +229,38 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
       setQueueData(data)
       const activeCount = data.active_requests?.length || 0
       if (prevActiveCountRef.current > 0 && activeCount !== prevActiveCountRef.current) {
-        void onRefresh()
+        void fetchTasks()
       }
       prevActiveCountRef.current = activeCount
     } catch {
       // Non-fatal: keep last snapshot
     }
-  }, [api, onRefresh])
+  }, [api, fetchTasks])
 
   const liveRequests = queueData?.active_requests || []
   const liveRunning = liveRequests.filter((r) => normStatus(r.status) === "processing").length
   const liveQueued = liveRequests.filter((r) => normStatus(r.status) === "queued").length
 
   useEffect(() => {
+    if (!isActive) return
     void loadQueue()
-  }, [loadQueue])
+  }, [isActive, refreshTick, loadQueue])
 
   useEffect(() => {
+    if (!isActive) return
     const intervalMs = liveRequests.length > 0 ? 2500 : 5000
     const id = window.setInterval(() => {
       if (!document.hidden) void loadQueue()
     }, intervalMs)
     return () => window.clearInterval(id)
-  }, [loadQueue, liveRequests.length])
+  }, [isActive, loadQueue, liveRequests.length])
 
-  const stats = useMemo(() => {
+  useEffect(() => {
+    if (!isActive || searchOverride) return
+    void fetchTasks()
+  }, [isActive, searchOverride, refreshTick, fetchTasks])
+
+  const clientStats = useMemo(() => {
     let done = 0, run = 0, queue = 0, fail = 0
     for (const item of tasks) {
       const s = normStatus(item.status)
@@ -113,19 +272,38 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
     return { total: tasks.length, done, run, queue, fail }
   }, [tasks])
 
-  const hasActiveTasks = stats.run + stats.queue + liveRequests.length > 0
+  const stats = serverPaged
+    ? {
+        total: serverStats.total,
+        done: serverStats.succeeded,
+        run: serverStats.processing,
+        queue: serverStats.queued,
+        fail: serverStats.failed,
+      }
+    : clientStats
+
+  const hasActiveTasks = stats.run + stats.queue > 0
   useEffect(() => {
-    if (!hasActiveTasks) return
+    if (!hasActiveTasks || !isActive) return
     setNowSec(Date.now() / 1000)
     const id = window.setInterval(() => setNowSec(Date.now() / 1000), 1000)
     return () => window.clearInterval(id)
-  }, [hasActiveTasks])
+  }, [hasActiveTasks, isActive])
 
   const hasFilter = Boolean(
     search.trim() || statusFilter !== "all" || kindFilter !== "all" || sourceFilter !== "all" || dateFrom || dateTo
   )
+  const hasAppliedFilter = Boolean(
+    (serverPaged ? debouncedSearch : search).trim() ||
+      statusFilter !== "all" ||
+      kindFilter !== "all" ||
+      sourceFilter !== "all" ||
+      dateFrom ||
+      dateTo
+  )
 
-  const filtered = useMemo(() => {
+  const clientFiltered = useMemo(() => {
+    if (serverPaged) return tasks
     const q = search.trim().toLowerCase()
     const fromTs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() / 1000 : 0
     const toTs = dateTo ? new Date(`${dateTo}T23:59:59`).getTime() / 1000 : 0
@@ -142,25 +320,44 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
       return true
     })
     return list.sort((a, b) => (sortDesc ? (b.created_at || 0) - (a.created_at || 0) : (a.created_at || 0) - (b.created_at || 0)))
-  }, [tasks, search, statusFilter, kindFilter, sourceFilter, dateFrom, dateTo, sortDesc])
+  }, [serverPaged, tasks, search, statusFilter, kindFilter, sourceFilter, dateFrom, dateTo, sortDesc])
 
-  const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
+  const totalCount = serverPaged ? serverStats.total : tasks.length
+  const filteredCount = serverPaged ? serverFiltered : clientFiltered.length
+  const pages = Math.max(1, Math.ceil(filteredCount / pageSize))
   const safePage = Math.min(page, pages)
-  const slice = filtered.slice((safePage - 1) * pageSize, safePage * pageSize)
+  const slice = serverPaged
+    ? tasks
+    : clientFiltered.slice((safePage - 1) * pageSize, safePage * pageSize)
+
+  useEffect(() => {
+    if (page > pages) setPage(pages)
+  }, [page, pages])
 
   const renderDuration = (task: TaskItem) => {
     if (task.total_elapsed == null && task.queue_elapsed == null) {
-      return task.elapsed != null ? `${task.elapsed}s` : ""
+      return task.elapsed != null ? <span className="font-mono text-[11px] tabular-nums">{`${task.elapsed}s`}</span> : ""
     }
     const total = task.total_elapsed ?? Math.max(0, nowSec - (task.created_at || 0))
     const queue = task.status === "queued" ? total : task.queue_elapsed || 0
     const gen = task.elapsed ?? (task.status === "processing" ? Math.max(0, total - queue) : 0)
+    const tip = [
+      `${tr("dur_queue")}: ${queue.toFixed(1)}s`,
+      `${tr("dur_gen")}: ${gen.toFixed(1)}s`,
+      `${tr("dur_total")}: ${total.toFixed(1)}s`,
+    ].join("\n")
     return (
-      <div className="space-y-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap">
-        <div>{`${tr("dur_queue")} ${queue.toFixed(1)}s`}</div>
-        <div>{`${tr("dur_gen")} ${gen.toFixed(1)}s`}</div>
-        <div className="text-muted-foreground">{`${tr("dur_total")} ${total.toFixed(1)}s`}</div>
-      </div>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <div className="space-y-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap cursor-default">
+            <div>{`${total.toFixed(1)}s`}</div>
+            {queue >= 1 && (
+              <div className="text-[10px] text-muted-foreground">{`${tr("dur_queue")} ${queue.toFixed(1)}s`}</div>
+            )}
+          </div>
+        </TooltipTrigger>
+        <TooltipContent>{tip}</TooltipContent>
+      </Tooltip>
     )
   }
 
@@ -168,18 +365,13 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
   const museQ = queueData?.muse
   const flowPool = flowQ?.pool
   const flowSpaces = flowQ?.spaces
-  const flowProfiles = useMemo(() => {
-    const names = new Set<string>([
+  const flowProfiles = Array.from(
+    new Set<string>([
       ...Object.keys(flowPool?.active_by_profile || {}),
       ...Object.keys(flowSpaces?.warm_spaces_by_profile || {}),
       ...Object.keys(flowPool?.cooldown_by_profile || {}),
     ])
-    return Array.from(names).sort((a, b) => a.localeCompare(b))
-  }, [flowPool, flowSpaces])
-
-  const handleRefreshAll = async () => {
-    await Promise.all([loadQueue(), Promise.resolve(onRefresh())])
-  }
+  ).sort((a, b) => a.localeCompare(b))
 
   return (
     <div className="space-y-4">
@@ -193,14 +385,21 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
               {tr("queue_live_badge", { active: liveRunning, queued: liveQueued })}
             </Badge>
           </div>
-          <Button type="button" variant="outline" size="xs" onClick={() => void handleRefreshAll()}>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            onClick={() => {
+              void loadQueue()
+              void fetchTasks()
+            }}
+          >
             <RefreshCw className="size-3" />
             {tr("btn_refresh")}
           </Button>
         </div>
 
         <div className="grid grid-cols-1 gap-3 p-4 md:grid-cols-2">
-          {/* Google Flow Bridge Live Card */}
           <div className="rounded-lg border bg-muted/20 p-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold">
@@ -269,7 +468,6 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
             )}
           </div>
 
-          {/* Muse Engine Live Card */}
           <div className="rounded-lg border bg-muted/20 p-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold">
@@ -303,7 +501,6 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
           </div>
         </div>
 
-        {/* Live Active & Queued Requests Table */}
         {liveRequests.length === 0 ? (
           <div className="border-t px-4 py-3 text-xs text-muted-foreground">
             {tr("queue_live_idle")}
@@ -375,7 +572,6 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
         )}
       </div>
 
-      {/* Historical Stats */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <StatCard label={tr("stat_total")} value={stats.total} icon={Layers} tone="info" />
         <StatCard label={tr("stat_done")} value={stats.done} icon={CheckCircle2} tone="success" />
@@ -391,10 +587,7 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
               <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
                 value={search}
-                onChange={(e) => {
-                  setSearch(e.target.value)
-                  setPage(1)
-                }}
+                onChange={(e) => setSearch(e.target.value)}
                 placeholder={tr("search_tasks")}
                 className="h-8 pl-8 text-xs"
               />
@@ -414,7 +607,7 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
             </Select>
 
             <Select value={kindFilter} onValueChange={(v) => { setKindFilter(v); setPage(1) }}>
-              <SelectTrigger size="sm" className="w-auto min-w-[120px]">
+              <SelectTrigger size="sm" className="w-auto min-w-[128px]">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -458,6 +651,7 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
                 size="xs"
                 onClick={() => {
                   setSearch("")
+                  setDebouncedSearch("")
                   setStatusFilter("all")
                   setKindFilter("all")
                   setSourceFilter("all")
@@ -470,10 +664,28 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
                 {tr("btn_reset")}
               </Button>
             )}
+
+            <Badge
+              variant="secondary"
+              data-testid="tasks-filter-count"
+              className="tabular-nums"
+            >
+              {hasAppliedFilter
+                ? tr("pager_filtered", { shown: filteredCount, total: totalCount })
+                : tr("pager_total", { total: totalCount })}
+            </Badge>
           </div>
 
           <div className="flex items-center gap-1.5">
-            <Button type="button" variant="outline" size="sm" onClick={() => void handleRefreshAll()}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                void fetchTasks()
+                void loadQueue()
+              }}
+            >
               <RefreshCw className="size-3.5" />
               {tr("btn_refresh")}
             </Button>
@@ -491,7 +703,8 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
                   onConfirm: async () => {
                     await api("/admin/tasks/clear", { method: "POST", body: { keep: 0 } })
                     toast.success(tr("toast_deleted"))
-                    await handleRefreshAll()
+                    setPage(1)
+                    await fetchTasks()
                   },
                 })
               }
@@ -505,15 +718,17 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>{tr("col_task")}</TableHead>
-              <TableHead>{tr("col_type")}</TableHead>
               <TableHead>{tr("col_prompt")}</TableHead>
+              <TableHead>{tr("col_type")}</TableHead>
               <TableHead>{tr("col_status")}</TableHead>
               <TableHead>{tr("col_duration")}</TableHead>
               <TableHead>
                 <button
                   type="button"
-                  onClick={() => setSortDesc((v) => !v)}
+                  onClick={() => {
+                    setSortDesc((v) => !v)
+                    setPage(1)
+                  }}
                   className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
                 >
                   <span>{tr("col_created")}</span>
@@ -525,15 +740,15 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
             </TableRow>
           </TableHeader>
           <TableBody data-testid="tasks-tbody">
-            {!tasks.length ? (
+            {!totalCount ? (
               <TableRow>
-                <TableCell colSpan={8} className="py-12 text-center text-muted-foreground">
+                <TableCell colSpan={7} className="py-12 text-center text-muted-foreground">
                   {tr("empty_tasks")}
                 </TableCell>
               </TableRow>
             ) : !slice.length ? (
               <TableRow>
-                <TableCell colSpan={8} className="py-12 text-center text-muted-foreground">
+                <TableCell colSpan={7} className="py-12 text-center text-muted-foreground">
                   {tr("empty_filtered")}
                 </TableCell>
               </TableRow>
@@ -558,39 +773,48 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
                         : norm === "queued"
                           ? tr("status_queued")
                           : item.status
-                const src = taskSource(item)
-                const accLabel = accounts.find((a) => a.id === item.account)?.label
-                const accDisplay = item.profile
-                  ? `Flow: ${item.profile}`
-                  : accLabel
-                    ? `${accLabel} (${item.account})`
-                    : item.account || ""
-                const resBytes = item.result?.bytes ?? item.result?.size
+                const accObj = accounts.find((a) => a.id === item.account)
+                const accDisplay = item.profile ? `Flow: ${item.profile}` : accObj?.label || item.account || ""
+                const errText = item.error ? translateServerMessage(item.error, lang) : ""
+                const isExpanded = expandedPrompts.has(item.id)
+                const promptText = item.prompt || item.id
+                const toggleExpand = () => {
+                  setExpandedPrompts((prev) => {
+                    const next = new Set(prev)
+                    if (next.has(item.id)) next.delete(item.id)
+                    else next.add(item.id)
+                    return next
+                  })
+                }
 
                 return (
-                  <TableRow key={item.id}>
-                    <TableCell className="font-mono">
-                      <div className="font-medium text-foreground">{item.id}</div>
+                  <TableRow key={item.id} data-task-id={item.id}>
+                    <TableCell className="max-w-[340px]">
+                      <button
+                        type="button"
+                        onClick={toggleExpand}
+                        className={`block w-full text-left text-foreground hover:text-primary transition-colors cursor-pointer ${
+                          isExpanded ? "whitespace-normal break-words" : "truncate"
+                        }`}
+                        title={`${promptText}\nID: ${item.id}`}
+                      >
+                        {promptText}
+                      </button>
                       {accDisplay && (
-                        <div className="text-[10px] text-muted-foreground mt-0.5">
-                          {item.profile ? accDisplay : `${accDisplay}, #${item.attempt || 1}`}
+                        <div className="font-mono text-[10px] text-muted-foreground mt-0.5 truncate" title={`ID: ${item.id}`}>
+                          {item.attempt && item.attempt > 1 ? `${accDisplay}, #${item.attempt}` : accDisplay}
                         </div>
                       )}
                     </TableCell>
                     <TableCell>
-                      <div className="flex flex-col items-start gap-1">
-                        <Badge variant={item.kind === "video" ? "info" : "purple"}>
-                          {item.kind === "video" ? tr("kind_video") : tr("kind_image")}
-                        </Badge>
-                        <span className="font-mono text-[10px] text-muted-foreground">
-                          {item.model || (src === "flow" ? `flow-${item.kind}` : `muse-${item.kind}`)}
-                        </span>
-                      </div>
-                    </TableCell>
-                    <TableCell className="max-w-[260px]">
-                      <div className="truncate" title={item.prompt || ""}>
-                        {item.prompt || ""}
-                      </div>
+                      <Badge variant={item.kind === "video" ? "info" : "purple"}>
+                        {item.kind === "video" ? tr("kind_video") : tr("kind_image")}
+                      </Badge>
+                      {item.model && (
+                        <div className="mt-0.5 font-mono text-[10px] text-muted-foreground">
+                          {item.model}
+                        </div>
+                      )}
                     </TableCell>
                     <TableCell>
                       <Badge variant={variant}>{statusLabel}</Badge>
@@ -601,26 +825,70 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
                     </TableCell>
                     <TableCell className="max-w-[220px]">
                       {item.result?.url ? (
-                        <div className="flex items-center gap-2">
-                          <a
-                            href={item.result.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-blue-500 hover:underline whitespace-nowrap"
-                          >
-                            {tr("view_result")}
-                            <ExternalLink className="size-3" />
-                          </a>
-                          {resBytes ? (
+                        <div className="flex items-center gap-1.5">
+                          {onPreview ? (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              onClick={() =>
+                                onPreview({
+                                  kind: item.kind === "video" ? "video" : "image",
+                                  title: item.prompt || item.id,
+                                  url: item.result!.url!,
+                                })
+                              }
+                            >
+                              <Eye className="size-3" />
+                              {tr("preview_title")}
+                            </Button>
+                          ) : (
+                            <a
+                              href={item.result.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-blue-500 hover:underline whitespace-nowrap"
+                            >
+                              {tr("view_result")}
+                              <ExternalLink className="size-3" />
+                            </a>
+                          )}
+                          <Button type="button" variant="ghost" size="icon-xs" asChild title={tr("studio_btn_download")}>
+                            <a href={item.result.url} download>
+                              <Download className="size-3" />
+                            </a>
+                          </Button>
+                          {item.result.bytes ? (
                             <span className="font-mono text-[11px] text-muted-foreground">
-                              {fmtBytes(resBytes)}
+                              {fmtBytes(item.result.bytes)}
                             </span>
                           ) : null}
                         </div>
                       ) : item.error ? (
-                        <span className="text-red-500 break-words line-clamp-2" title={translateServerMessage(item.error, lang)}>
-                          {translateServerMessage(item.error, lang)}
-                        </span>
+                        <div className="flex items-start gap-1.5">
+                          <span className="text-red-500 break-words line-clamp-2 flex-1 min-w-0" title={errText}>
+                            {errText}
+                          </span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            className="shrink-0 text-muted-foreground hover:text-foreground"
+                            data-testid="btn-copy-task-error"
+                            onClick={async () => {
+                              try {
+                                await copyToClipboard(formatTaskErrorReport(item, accObj, lang, tr))
+                                toast.success(tr("toast_error_copied"))
+                              } catch {
+                                toast.error("Copy failed")
+                              }
+                            }}
+                            title={tr("btn_copy_error")}
+                            aria-label={tr("btn_copy_error")}
+                          >
+                            <Copy className="size-3.5" />
+                          </Button>
+                        </div>
                       ) : null}
                     </TableCell>
                     <TableCell className="text-right">
@@ -632,7 +900,7 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
                         onClick={async () => {
                           try {
                             await api(`/admin/tasks/${encodeURIComponent(item.id)}`, { method: "DELETE" })
-                            await handleRefreshAll()
+                            await fetchTasks()
                           } catch (err) {
                             toast.error(err instanceof Error ? err.message : "Error")
                           }
@@ -649,14 +917,14 @@ export function TasksTab({ tasks, accounts, lang, api, tr, onRefresh, onConfirm 
           </TableBody>
         </Table>
 
-        <div className="border-t px-4 py-2.5">
+        <div className="border-t px-4 py-2.5 space-y-2">
           <PaginationBar
-            total={filtered.length}
-            allTotal={tasks.length}
-            hasFilter={hasFilter}
+            total={filteredCount}
+            allTotal={totalCount}
+            hasFilter={hasAppliedFilter}
             page={safePage}
             pageSize={pageSize}
-            pageSizes={[10, 20, 50]}
+            pageSizes={[10, 20, 50, 100]}
             onPageChange={setPage}
             onPageSizeChange={(s) => {
               setPageSize(s)

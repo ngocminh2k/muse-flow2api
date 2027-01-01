@@ -15,11 +15,13 @@ import sys
 import time
 from types import SimpleNamespace
 
-HERE = __file__.rsplit("/", 2)[0]
-sys.path.insert(0, HERE)
+from pathlib import Path
 
-from cdp import CDP, http_json  # noqa: E402
-import engine as E  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from muse2api.cdp import CDP, http_json  # noqa: E402
+from muse2api import engine as E  # noqa: E402
 
 CDP_PORT = 19210
 PNG_B64 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmM"
@@ -88,12 +90,12 @@ def main():
         for i in range(12):
             time.sleep(0.5)
             old = c.js("""(function(){return Boolean(document.querySelector('button[aria-label*="Remove attachment" i]'));})()""")
-            zh = c.js("""(function(){return Boolean(document.querySelector('button[aria-label*="\u79fb\u9664\u9644\u4ef6"]'));})()""")
+            zh = c.js("""(function(){return Boolean(document.querySelector('button[aria-label*="移除附件"]'));})()""")
             img = c.js("""(function(){var ov=document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
                 var comp=ov?ov.closest('form')||ov.parentElement.parentElement.parentElement:null;
                 return comp?comp.querySelectorAll('img').length:-1;})()""")
             if old or zh or img:
-                print(f"  [t={i*0.5+0.5}s] OLD(Remove attachment EN)={old}  NEW(remove attachment ZH)={zh}  composerImgs={img}")
+                print(f"  [t={i*0.5+0.5}s] OLD(Remove attachment EN)={old}  NEW(移除附件 ZH)={zh}  composerImgs={img}")
                 if old or zh:
                     break
         # Dọn dẹp tệp đính kèm thử nghiệm

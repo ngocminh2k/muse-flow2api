@@ -6,13 +6,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(_REPO_ROOT, "src"))
+sys.path.insert(0, _REPO_ROOT)
 
 os.environ["MUSE2API_DATA_DIR"] = tempfile.mkdtemp(prefix="muse2api_so_")
 os.environ["MUSE2API_KEY"] = "so-test-key"
 
-import app
-from schema_validator import validate_json_schema
+from muse2api import app
+from muse2api.schema_validator import validate_json_schema
 
 
 async def _asgi_post(path: str, payload: dict):
@@ -234,7 +236,7 @@ class StructuredOutputAndToolProtocolTests(unittest.TestCase):
         self.assertEqual(da["content"][0]["input"], {"city": "Paris"})
 
     def test_schema_validator_allof_and_not(self):
-        from schema_validator import validate_json_schema
+        from muse2api.schema_validator import validate_json_schema
         schema = {
             "allOf": [
                 {"type": "string", "minLength": 2},
@@ -298,7 +300,7 @@ class StructuredOutputAndToolProtocolTests(unittest.TestCase):
             self.assertEqual(d3["choices"][0]["message"]["content"], "plain text")
 
     def test_auto_tool_choice_preserves_normal_prose_with_brackets(self):
-        from chat_protocol import parse_upgraded_tool_response
+        from muse2api.chat_protocol import parse_upgraded_tool_response
         prose = "In Python, [1, 2, 3] is mutable and {a: 1} is not valid JSON."
         calls, text, malformed = parse_upgraded_tool_response(
             prose, allowed_names=["get_weather"], tool_choice="auto",
@@ -422,8 +424,8 @@ class StructuredOutputAndToolProtocolTests(unittest.TestCase):
             self.assertEqual(st_mt, 200, b_mt)
             self.assertIn('{"mode": "op", "ops": [{"name": "read_file", "args": {"path": "README.md"}}]}', seen_openai[0])
             self.assertIn("Operation result (read_file):\n# Hello", seen_openai[0])
-            self.assertNotIn("[Tool result]", seen_openai[0])
-            self.assertNotIn("[Tool call request]", seen_openai[0])
+            self.assertNotIn("[Tool Output]", seen_openai[0])
+            self.assertNotIn("[Tool Call]", seen_openai[0])
 
         seen_anth: list[str] = []
 
@@ -446,8 +448,8 @@ class StructuredOutputAndToolProtocolTests(unittest.TestCase):
             self.assertEqual(st_ma, 200, b_ma)
             self.assertIn('{"mode": "op", "ops": [{"name": "read_file", "args": {"path": "README.md"}}]}', seen_anth[0])
             self.assertIn("Operation result (read_file):\n# Hello", seen_anth[0])
-            self.assertNotIn("[Call tool", seen_anth[0])
-            self.assertNotIn("[Tool output]", seen_anth[0])
+            self.assertNotIn("[Tool Call ", seen_anth[0])
+            self.assertNotIn("[Tool Result]", seen_anth[0])
 
 
 if __name__ == "__main__":

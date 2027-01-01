@@ -11,12 +11,13 @@ import unittest
 from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT / "src"))
 sys.path.insert(0,str(ROOT))
 HOME=tempfile.TemporaryDirectory(prefix='m2a-release-integration-')
 os.environ.update(MUSE2API_HOME=HOME.name,MUSE2API_PROFILE_ROOT=HOME.name,MUSE2API_KEY='fixture-only')
-import app
+from muse2api import app
 import requests
-from store import Store
+from muse2api.store import Store
 from test_media_delete import Client
 
 COMMIT='b'*40
@@ -49,10 +50,11 @@ class ReleaseIntegrationTests(unittest.TestCase):
 
     def test_new_modules_are_in_docker_and_maintainer_copy_lists(self):
         docker=(ROOT/'Dockerfile').read_text()
-        for name in ['generation_timing.py','thumbnails.py']:
-            self.assertIn(name,docker);self.assertIn(name,app.TRACKED_REPO_PATHS)
-        for name in ['GENERATION_QUEUE.md','VERSION_REPORTING.md']:
-            self.assertIn(name,app.TRACKED_REPO_PATHS)
+        self.assertIn('COPY src/ ./src/',docker)
+        self.assertIn('src',app.TRACKED_REPO_PATHS)
+        self.assertIn('docs',app.TRACKED_REPO_PATHS)
+        for rel in ['src/muse2api/generation_timing.py','src/muse2api/thumbnails.py','docs/GENERATION_QUEUE.md','docs/VERSION_REPORTING.md']:
+            self.assertTrue((ROOT/rel).is_file(),rel)
 
     def test_queue_put_preflight_is_allowed(self):
         async def check():
@@ -114,6 +116,68 @@ class ReleaseIntegrationTests(unittest.TestCase):
         with patch.object(app,'MANAGED_DEPLOYMENT',False),patch.object(app.store,'tasks',{'fixture':{'status':'queued'}}),patch('requests.get')as get:
             with self.assertRaises(app.HTTPException)as cm:app._upgrade_from_github_sync()
         self.assertEqual(cm.exception.status_code,409);get.assert_not_called()
+
+    def test_upgrade_preflight_blocks_auto_import_and_browser_sessions(self):
+        with patch.object(app.store,'tasks',{}), \
+             patch.object(app.auto_import_manager,'_active_job',return_value={'job_id':'ai-1'}), \
+             patch.object(app.guided_login_manager,'active_session_count',return_value=0):
+            pf=app._upgrade_preflight_status()
+            self.assertFalse(pf['can_upgrade'])
+            self.assertTrue(pf['auto_import_running'])
+            self.assertIn('auto-import',pf['busy_reason'])
+            with patch.object(app,'MANAGED_DEPLOYMENT',False),patch('requests.get')as get:
+                with self.assertRaises(app.HTTPException)as cm:app._upgrade_from_github_sync()
+                self.assertEqual(cm.exception.status_code,409);get.assert_not_called()
+
+        with patch.object(app.store,'tasks',{}), \
+             patch.object(app.auto_import_manager,'_active_job',return_value=None), \
+             patch.object(app.guided_login_manager,'active_session_count',return_value=1):
+            pf2=app._upgrade_preflight_status()
+            self.assertFalse(pf2['can_upgrade'])
+            self.assertEqual(pf2['browser_sessions'],1)
+            self.assertIn('browser/VPN',pf2['busy_reason'])
+
+        async def check_route():
+            async with Client(app.app,{'Authorization':'Bearer fixture-only'}) as client:
+                with patch.object(app.store,'tasks',{}), \
+                     patch.object(app.auto_import_manager,'_active_job',return_value=None), \
+                     patch.object(app.guided_login_manager,'active_session_count',return_value=0):
+                    r=await client.request('GET','/admin/update/preflight')
+                    self.assertEqual(r.status_code,200)
+                    body=json.loads(r.body)
+                    self.assertTrue(body['can_upgrade'])
+                    self.assertEqual(body['busy_reason'],'')
+        asyncio.run(check_route())
+
+    def test_shutdown_stops_tracked_browser_processes(self):
+        from muse2api import guided_login as gl
+
+        class FakeProc:
+            def __init__(self):
+                self.pid=999999
+                self.terminated=False
+            def poll(self):
+                return 0 if self.terminated else None
+            def terminate(self):
+                self.terminated=True
+            def wait(self,timeout=None):
+                self.terminated=True
+                return 0
+
+        fp=FakeProc()
+        gl._track_child_proc(fp)
+        sid='shutdown-guard-test'
+        gl.guided_login_manager._sessions[sid]={'session_id':sid,'status':'waiting_login','cancelled':False}
+        try:
+            self.assertGreaterEqual(gl.guided_login_manager.active_session_count(),1)
+            with patch.object(gl.os,'killpg',side_effect=OSError('no pg')):
+                stopped=gl.guided_login_manager.shutdown_all_sync()
+            self.assertGreaterEqual(stopped,1)
+            self.assertTrue(fp.terminated)
+            self.assertEqual(gl.guided_login_manager._sessions[sid]['status'],'cancelled')
+        finally:
+            gl.guided_login_manager._sessions.pop(sid,None)
+            gl._untrack_child_proc(fp)
 
 if __name__=='__main__':
     unittest.main(verbosity=2)

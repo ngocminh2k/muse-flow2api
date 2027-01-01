@@ -12,14 +12,15 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 HOME = tempfile.TemporaryDirectory(prefix="muse-anthropic-test-")
 os.environ.update(MUSE2API_HOME=HOME.name, MUSE2API_PROFILE_ROOT=HOME.name,
                   MUSE2API_KEY="anthropic-test-key", MUSE2API_AUTO_UPDATE="0")
-import app  # noqa: E402
+from muse2api import app  # noqa: E402
 
 PROMPT = "Say hello"
-REPLY = ["Hello ", "world, ", "\u4f60\u597d"]
+REPLY = ["Hello ", "world, ", "你好"]
 
 
 def parse_sse(raw: bytes) -> list[tuple[str, dict]]:
@@ -204,8 +205,8 @@ class AnthropicMessagesTests(unittest.TestCase):
         self.assertEqual(res["status"], 200)
         prompt = self.captured_prompts[0]
         self.assertIn("Be concise.", prompt)
-        self.assertIn("[Call tool weather]", prompt)
-        self.assertIn("[Tool output]", prompt)
+        self.assertIn("[Tool Call weather]", prompt)
+        self.assertIn("[Tool Result]", prompt)
         self.assertIn("Sunny 22C", prompt)
         body = json.loads(res["body"])
         self.assertEqual(body["stop_reason"], "end_turn")

@@ -3,6 +3,7 @@ export type Lang = "vi" | "en"
 export type AdminTab =
   | "pool"
   | "proxies"
+  | "vpn"
   | "tasks"
   | "media"
   | "play"
@@ -52,21 +53,33 @@ export interface Account {
   label: string
   enabled: boolean
   ok?: boolean | null
+  block_reason?: string | null
   essential_ok?: boolean
   cookie_count: number
   proxy?: AccountProxyInfo | null
   proxy_status?: AccountProxyStatus | null
   note?: string | null
   last_used?: number | null
+  use_count?: number | null
+  last_keepalive?: number | null
   expires_at?: number | null
   expires_estimated?: boolean
   vml_expires_at?: number | null
   sess_expires_at?: number | null
   onetap_expires_at?: number | null
   one_tap_ready?: boolean
+  has_credentials?: boolean
+  has_2fa?: boolean
+  cred_email?: string | null
   quota?: AccountQuota | null
   invite?: AccountInviteInfo | null
+  video_enabled?: boolean
   video_24h_count?: number | null
+  video_7d_count?: number | null
+  video_24h_sec?: number | null
+  video_7d_sec?: number | null
+  video_cycle_reset_at?: number | null
+  video_recovering_24h_sec?: number | null
   video_next_slot_at?: number | null
   video_cooldown_until?: number | null
   video_cooldown_left?: number | null
@@ -89,11 +102,38 @@ export interface GenerationQueueSettings {
   queue_timeout: number
 }
 
+export interface RuntimeSettings {
+  tool_protocol: boolean
+  stream_reasoning: boolean
+  thread_cache_enabled: boolean
+  auto_delete_threads: boolean
+  mcp_enabled: boolean
+  rtk_compress_enabled?: boolean
+  estimate_usage: boolean
+  queue_timeout: number
+  max_concurrency?: number
+  image_timeout: number
+  video_timeout: number
+  chat_timeout: number
+  video_hedge: boolean
+  busy_retries: number
+  keepalive_disabled_accounts: boolean
+  keepalive_interval_min?: number
+  auto_relogin_batch_size?: number
+  auto_relogin_concurrency?: number
+  auto_relogin_cooldown_hours?: number
+  save_media?: boolean
+  media_retention_days: number
+  max_tasks: number
+  public_base: string
+}
+
 export interface StatusConfig {
   site?: string
   cdp_port?: number
   image_timeout?: number
   video_timeout?: number
+  chat_timeout?: number
   host?: string
   port?: number
   public_base?: string
@@ -128,8 +168,10 @@ export interface AdminStatusResponse {
   accounts?: Account[]
   stats?: PoolStats
   generation_queue?: GenerationQueueSettings
+  runtime_settings?: RuntimeSettings
   media_count?: number
   browser_running: boolean
+  browser_fallback_count?: number
   transport?: string
   noise_available?: boolean
   rust_worker?: boolean
@@ -138,6 +180,7 @@ export interface AdminStatusResponse {
   max_concurrency?: number
   base_url?: string
   tunnel?: TunnelStatus
+  auto_import?: AutoImportSummary | null
   config?: StatusConfig
 }
 
@@ -153,6 +196,9 @@ export interface ProxyPoolStatus {
   muse_reachable?: boolean | null
   muse_geo_ok?: boolean | null
   latency_ms?: number | null
+  quality_score?: number | null
+  quality_grade?: "A" | "B" | "C" | "D" | "F" | string | null
+  recent_fails?: number | null
   error?: string | null
   checked_at?: number | null
   auto_disabled?: boolean | null
@@ -167,15 +213,78 @@ export interface ProxyPoolEntry {
   endpoint?: string | null
   enabled?: boolean
   running?: boolean
+  vpn_account_id?: string
+  vpn_provider?: "surfshark" | "proton" | string
+  vpn_key_name?: string
   status?: ProxyPoolStatus | null
   assigned_accounts?: Array<{ id: string; label: string }>
 }
 
+export interface VpnAccountEntry {
+  id: string
+  provider: "surfshark" | "proton"
+  label: string
+  account_email?: string
+  plan?: string
+  max_connections: number
+  recommended_limit: number
+  max_tier: number
+  max_keys: number
+  remote_keys_count: number
+  proxy_count: number
+  enabled_proxy_count: number
+  healthy_proxy_count: number
+  has_profile?: boolean
+  proxy?: AccountProxyInfo | null
+  proxy_issue?: "pool_deleted" | "pool_disabled" | "pool_unreachable" | "proxy_failed" | null
+  subscription_expires_at?: number | null
+  subscription_renew?: boolean | null
+  subscription_delinquent?: number
+  subscription_expires_manual?: boolean
+  subscription_note?: string
+  status: "connected" | "needs_reauth" | string
+  last_error?: string
+  created_at?: number | null
+  updated_at?: number | null
+}
+
+export interface VpnAccountsResponse {
+  ok?: boolean
+  vpn_accounts: VpnAccountEntry[]
+}
+
+export interface VpnConnectStatus {
+  session_id?: string
+  mode?: string
+  provider?: "surfshark" | "proton"
+  status?: string
+  message?: string
+  error?: string
+  login_url?: string
+  proxy?: AccountProxyInfo | null
+  vpn_account_id?: string
+  vpn_account?: VpnAccountEntry
+  added_count?: number
+  ok_count?: number
+  auto_disabled_count?: number
+  avg_score?: number | null
+  grade_counts?: Record<string, number>
+  needs_reauth?: boolean
+  errors?: string[]
+  proxies?: ProxyPoolEntry[]
+  vpn_accounts?: VpnAccountEntry[]
+  stats?: ProxyPoolResponse["stats"]
+}
+
 export interface ProxyPoolResponse {
   proxies: ProxyPoolEntry[]
+  vpn_accounts?: VpnAccountEntry[]
+  in_docker?: boolean
+  vpn_login_available?: boolean
   wireproxy_available?: boolean
   port_range?: [number, number]
   max_accounts_per_proxy?: number
+  sweep_interval_minutes?: number
   stats?: {
     total?: number
     enabled?: number
@@ -188,6 +297,8 @@ export interface ProxyPoolResponse {
   tested_count?: number
   auto_disabled_count?: number
   auto_disabled?: string[]
+  avg_score?: number | null
+  grade_counts?: Record<string, number>
   migrated_accounts?: Array<{
     account_id: string
     label: string
@@ -293,6 +404,23 @@ export interface AdminQueueResponse {
   active_requests: ActiveQueueRequest[]
 }
 
+export interface TaskStats {
+  total: number
+  succeeded: number
+  processing: number
+  queued: number
+  failed: number
+}
+
+export interface TasksResponse {
+  tasks?: TaskItem[]
+  total?: number
+  filtered?: number
+  offset?: number
+  limit?: number
+  stats?: TaskStats
+}
+
 export interface MediaItem {
   name: string
   kind: "video" | "image" | string
@@ -333,6 +461,7 @@ export interface AutoImportRow {
   index: number
   email: string
   has_2fa?: boolean
+  has_email_otp?: boolean
   existing_id?: string | null
   proxy?: { server: string } | null
   proxy_source?: string | null
@@ -345,17 +474,35 @@ export interface AutoImportRow {
   browser_test?: { ok: boolean; quota_found?: boolean; weekly_used_pct?: number } | null
 }
 
+export interface AutoImportCounts {
+  total?: number
+  pending?: number
+  running?: number
+  needs_human?: number
+  succeeded?: number
+  warning?: number
+  failed?: number
+  skipped?: number
+  cancelled?: number
+}
+
+export interface AutoImportSummary {
+  job_id: string
+  status: string
+  created_at?: number | null
+  finished_at?: number | null
+  concurrency?: number
+  active_indices?: number[]
+  counts?: AutoImportCounts
+}
+
 export interface AutoImportJob {
   job_id: string
   status: string
-  counts?: {
-    total?: number
-    succeeded?: number
-    warning?: number
-    needs_human?: number
-    failed?: number
-    skipped?: number
+  options?: {
+    concurrency?: number
   }
+  counts?: AutoImportCounts
   rows?: AutoImportRow[]
 }
 
@@ -371,4 +518,20 @@ export interface InviteRow {
   invite_link?: string | null
   checked_at?: number | null
   error?: string | null
+}
+
+export interface CliToolEntry {
+  id: string
+  name: string
+  protocol: string
+  config_path: string
+  installed: boolean
+  connected: boolean
+  has_backup: boolean
+  snippet: string
+}
+
+export interface CliToolsResponse {
+  local_supported: boolean
+  tools: CliToolEntry[]
 }

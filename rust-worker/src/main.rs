@@ -30,9 +30,10 @@ use tokio_util_stream::ReceiverStream;
 use uuid::Uuid;
 
 use crate::media::{
-    builtin_prompt_re, extract_candidates, extract_done_text, is_media_status_pending,
-    is_quota_exhausted, is_service_busy, is_streaming_quota_ready, media_refusal_text, pick_ext,
-    summarize_model_error, Candidate, VIDEO_EXTS,
+    builtin_prompt_re, classify_failure, extract_candidates, extract_done_text,
+    is_media_status_pending, is_quota_exhausted, is_region_blocked, is_service_busy,
+    is_streaming_quota_ready, media_refusal_text, pick_ext, summarize_model_error, Candidate,
+    VIDEO_EXTS,
 };
 use crate::noise::{NoiseConn, NoiseCreds, NoisePool, ProxyConfig};
 use crate::proto::ServiceEventKind;
@@ -75,7 +76,10 @@ struct AppState {
 #[derive(Deserialize)]
 struct RefInput {
     mime: String,
+    #[serde(default)]
     data_base64: String,
+    #[serde(default)]
+    path: Option<String>,
     #[serde(default)]
     ext: String,
     #[serde(default)]
@@ -114,6 +118,8 @@ struct ChatReq {
     session_id: Option<String>,
     #[serde(default)]
     baseline_seq: i64,
+    #[serde(default)]
+    media_dir: String,
 }
 
 #[derive(Deserialize)]
@@ -148,6 +154,47 @@ fn default_expect() -> String {
 
 fn default_timeout() -> f64 {
     240.0
+}
+
+fn is_request_timeout_err(msg: &str) -> bool {
+    msg == "timeout" || msg.starts_with("timeout waiting for ")
+}
+
+fn is_transient_proxy_connect_err(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    if low.contains("407") || low.contains("auth") {
+        return false;
+    }
+    low.starts_with("proxy_err:")
+        && (low.contains(" 502")
+            || low.contains(" 503")
+            || low.contains("timed out")
+            || low.contains("closed connection")
+            || low.contains("reset"))
+}
+
+async fn checkout_with_proxy_retry(
+    pool: &NoisePool,
+    account_id: &str,
+    proxy: Option<&ProxyConfig>,
+    creds: &NoiseCreds,
+    allow_reuse: bool,
+    deadline: Instant,
+) -> Result<NoiseConn, String> {
+    match pool.checkout(account_id, proxy, creds, allow_reuse).await {
+        Ok(c) => Ok(c),
+        Err(e) => {
+            if proxy.is_some()
+                && is_transient_proxy_connect_err(&e)
+                && deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(5)
+            {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                pool.checkout(account_id, proxy, creds, false).await
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 fn classify_conn_err(msg: &str, has_proxy: bool) -> (&'static str, String) {
@@ -196,6 +243,17 @@ async fn upload_chunked(conn: &mut NoiseConn, rel_path: &str, raw: &[u8]) -> Res
     Ok(())
 }
 
+async fn load_ref_bytes(r: &RefInput, idx: usize) -> Result<Vec<u8>, String> {
+    if let Some(p) = r.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return tokio::fs::read(p)
+            .await
+            .map_err(|e| format!("failed to read ref {} from disk: {e}", idx + 1));
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(r.data_base64.trim())
+        .map_err(|e| format!("invalid base64 ref {}: {e}", idx + 1))
+}
+
 async fn prepare_items(
     conn: &mut NoiseConn,
     prompt: &str,
@@ -205,9 +263,7 @@ async fn prepare_items(
     let mut hashes = HashSet::new();
     let mut uploaded = Vec::new();
     for (i, r) in refs.iter().enumerate() {
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(r.data_base64.trim())
-            .map_err(|e| format!("invalid base64 ref {}: {e}", i + 1))?;
+        let raw = load_ref_bytes(r, i).await?;
         let mut h = Sha256::new();
         h.update(&raw);
         hashes.insert(format!("{:x}", h.finalize()));
@@ -220,10 +276,15 @@ async fn prepare_items(
             .map(str::to_string)
             .unwrap_or_else(|| format!("reference_{}{}", i + 1, ext));
         if r.mime.starts_with("image/") && raw.len() <= INLINE_IMAGE_MAX {
+            let b64 = if r.data_base64.trim().is_empty() {
+                base64::engine::general_purpose::STANDARD.encode(&raw)
+            } else {
+                r.data_base64.clone()
+            };
             items.push(json!({
                 "type": "image",
                 "mime_type": r.mime,
-                "data_base64": r.data_base64,
+                "data_base64": b64,
                 "filename": fname,
             }));
         } else {
@@ -299,6 +360,17 @@ async fn is_daemon_idle(conn: &mut NoiseConn) -> bool {
         return false;
     };
     is_health_payload_idle(&v)
+}
+
+/// Fail-safe inverse of `is_daemon_idle`: true only on HTTP 200 JSON with active background work.
+async fn is_daemon_actively_working(conn: &mut NoiseConn) -> bool {
+    let Ok((200, _, body)) = conn.request("GET", "/health", &[], Duration::from_secs(5)).await else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return false;
+    };
+    !is_health_payload_idle(&v)
 }
 
 async fn download_candidate(
@@ -440,6 +512,8 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "engine": "rust-noise-tokio",
+        "version": env!("CARGO_PKG_VERSION"),
+        "supports_ref_path": true,
         "active_tasks": st.active_tasks.load(Ordering::Relaxed),
         "warm_noise_conns": st.pool.warm_count().await,
     }))
@@ -481,11 +555,16 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
         .await
         .map_err(|e| ("generation", format!("mkdir media_dir failed: {e}")))?;
 
-    let mut conn = st
-        .pool
-        .checkout(&req.account_id, req.proxy.as_ref(), &req.creds, true)
-        .await
-        .map_err(|e| classify_conn_err(&e, req.proxy.is_some()))?;
+    let mut conn = checkout_with_proxy_retry(
+        &st.pool,
+        &req.account_id,
+        req.proxy.as_ref(),
+        &req.creds,
+        true,
+        deadline,
+    )
+    .await
+    .map_err(|e| classify_conn_err(&e, req.proxy.is_some()))?;
 
     let (items, upload_hashes, uploaded_paths) = match prepare_items(&mut conn, &req.prompt, &req.refs).await {
         Ok(v) => v,
@@ -681,11 +760,13 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                             && builtin_sent < 2
                             && builtin_prompt_re().is_match(&full_txt)
                             && !is_quota_exhausted(&full_txt)
+                            && !is_region_blocked(&full_txt)
+                            && !is_service_busy(&full_txt)
                         {
                             builtin_sent += 1;
                             let reply = json!({
                                 "session_id": session_id,
-                                "items": [{"type": "text", "text": "Use the built-in channel for this generation only"}],
+                                "items": [{"type": "text", "text": "Use the built-in Muse video channel for this generation only."}],
                             })
                             .to_string();
                             let _ = conn.send_req("POST", "/chat/stream", reply.as_bytes()).await;
@@ -718,9 +799,11 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         "/chat/history?limit=25&session_id={}",
                         utf8_percent_encode(&session_id, PATH_ENCODE_SET)
                     );
+                    let mut hist_evs: Vec<Value> = Vec::new();
                     if let Ok((200, _, hb)) = conn.request("GET", &hist_path, &[], Duration::from_secs(10)).await {
                         if let Ok(hv) = serde_json::from_slice::<Value>(&hb) {
                             if let Some(evs) = hv.pointer("/result/chat_events").and_then(|v| v.as_array()) {
+                                hist_evs = evs.clone();
                                 for cand in extract_candidates(evs, &req.expect) {
                                     if seen_paths.insert(cand.path.clone()) {
                                         if let Ok(Some(v)) = download_candidate(
@@ -747,16 +830,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         }
                     }
                     if is_daemon_idle(&mut conn).await {
-                        if is_quota_exhausted(&last_asst_txt) {
-                            result = Some(Err(("quota", summarize_model_error(&last_asst_txt, "quota"))));
-                        } else if is_service_busy(&last_asst_txt) {
-                            result = Some(Err(("busy", summarize_model_error(&last_asst_txt, "busy"))));
-                        } else if let Some(refusal) = media_refusal_text(&last_asst_txt, &req.expect) {
-                            result = Some(Err(("refusal", summarize_model_error(&refusal, "refusal"))));
-                        } else {
-                            // Assistant went idle with non-refusal text (no file delivered): allow account retry.
-                            result = Some(Err(("generation", summarize_model_error(&last_asst_txt, "text_only"))));
-                        }
+                        result = Some(Err(classify_failure(&last_asst_txt, &hist_evs, &req.expect)));
                         break 'push;
                     }
                     break 'push;
@@ -892,12 +966,26 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                     r
                 }
                 Err(e) => {
+                    const RECONNECT_DELAYS_MS: [u64; 5] = [2000, 4000, 6000, 8000, 10000];
+                    let attempt_idx = reconnects as usize;
                     reconnects += 1;
-                    if reconnects > 4 || Instant::now() >= deadline {
+                    if Instant::now() >= deadline && is_request_timeout_err(&e) {
+                        break;
+                    }
+                    if attempt_idx >= RECONNECT_DELAYS_MS.len() || Instant::now() >= deadline {
                         result = Some(Err(("generation", format!("Lost connection to Muse VM session: {e}"))));
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(2000)).await;
+                    let wait_ms = RECONNECT_DELAYS_MS[attempt_idx];
+                    let rem_wait = deadline.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(rem_wait.min(Duration::from_millis(wait_ms))).await;
+                    if Instant::now() >= deadline {
+                        if is_request_timeout_err(&e) {
+                            break;
+                        }
+                        result = Some(Err(("generation", format!("Lost connection to Muse VM session: {e}"))));
+                        break;
+                    }
                     match st.pool.checkout(&req.account_id, req.proxy.as_ref(), &req.creds, false).await {
                         Ok(fresh) => {
                             let old = std::mem::replace(&mut conn, fresh);
@@ -906,7 +994,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                             continue;
                         }
                         Err(ce) => {
-                            if reconnects >= 4 || Instant::now() >= deadline {
+                            if (reconnects as usize) >= RECONNECT_DELAYS_MS.len() || Instant::now() >= deadline {
                                 result = Some(Err(("generation", format!("Failed to reconnect to Muse VM session: {ce}"))));
                                 break;
                             }
@@ -1005,11 +1093,13 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 && txt_stable >= 2
                 && builtin_prompt_re().is_match(&cur_txt)
                 && !is_quota_exhausted(&cur_txt)
+                && !is_region_blocked(&cur_txt)
+                && !is_service_busy(&cur_txt)
             {
                 builtin_sent += 1;
                 let reply = json!({
                     "session_id": session_id,
-                    "items": [{"type": "text", "text": "Use the built-in channel for this generation only"}],
+                    "items": [{"type": "text", "text": "Use the built-in Muse video channel for this generation only."}],
                 })
                 .to_string();
                 let _ = conn.request("POST", "/chat/stream", reply.as_bytes(), Duration::from_secs(20)).await;
@@ -1038,15 +1128,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
             }
             let settled = !is_media_status_pending(&cur_txt) && txt_stable >= 6 && elapsed > 8.0;
             if settled && is_daemon_idle(&mut conn).await {
-                if is_quota_exhausted(&cur_txt) {
-                    result = Some(Err(("quota", summarize_model_error(&cur_txt, "quota"))));
-                } else if is_service_busy(&cur_txt) {
-                    result = Some(Err(("busy", summarize_model_error(&cur_txt, "busy"))));
-                } else if let Some(refusal) = media_refusal_text(&cur_txt, &req.expect) {
-                    result = Some(Err(("refusal", summarize_model_error(&refusal, "refusal"))));
-                } else {
-                    result = Some(Err(("generation", summarize_model_error(&cur_txt, "text_only"))));
-                }
+                result = Some(Err(classify_failure(&cur_txt, evs, &req.expect)));
                 break;
             }
         }
@@ -1056,7 +1138,36 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
         conn.send_reset(s).await;
         can_reuse = false;
     }
-    cleanup_uploads(&mut conn, &uploaded_paths).await;
+    let mut conn_alive = true;
+    if result.is_none() {
+        // Actively abort the timed-out Muse turn so the VM stops retrying in the background.
+        let cancel_body = json!({"session_id": session_id}).to_string();
+        match conn
+            .request("POST", "/chat/cancel", cancel_body.as_bytes(), Duration::from_secs(5))
+            .await
+        {
+            Ok((code, _, _)) => {
+                eprintln!(
+                    "[rust-worker] timeout cancel account={} session={} http={}",
+                    req.account_id,
+                    &session_id[..session_id.len().min(8)],
+                    code
+                );
+            }
+            Err(ce) => {
+                conn_alive = false;
+                eprintln!(
+                    "[rust-worker] timeout cancel failed account={} session={} err={}",
+                    req.account_id,
+                    &session_id[..session_id.len().min(8)],
+                    ce
+                );
+            }
+        }
+    }
+    if conn_alive {
+        cleanup_uploads(&mut conn, &uploaded_paths).await;
+    }
     if can_reuse {
         st.pool.checkin(&req.account_id, req.proxy.as_ref(), conn).await;
     } else {
@@ -1118,16 +1229,40 @@ fn extract_status_text(pl: &Value) -> Option<String> {
     Some(text.to_string())
 }
 
+fn collect_chat_media(
+    ev_wrap: &Value,
+    enabled: bool,
+    seen_media: &mut HashSet<String>,
+    pending_media: &mut Vec<(&'static str, Candidate)>,
+) {
+    if !enabled {
+        return;
+    }
+    let slice = std::slice::from_ref(ev_wrap);
+    for expect in ["video", "image"] {
+        for cand in extract_candidates(slice, expect) {
+            if seen_media.insert(cand.path.clone()) {
+                pending_media.push((expect, cand));
+            }
+        }
+    }
+}
+
 async fn run_chat_stream(
     st: Arc<AppState>,
     req: ChatReq,
     tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
 ) {
     let deadline = Instant::now() + Duration::from_secs_f64(req.timeout.max(5.0));
-    let mut conn = match st
-        .pool
-        .checkout(&req.account_id, req.proxy.as_ref(), &req.creds, true)
-        .await
+    let mut conn = match checkout_with_proxy_retry(
+        &st.pool,
+        &req.account_id,
+        req.proxy.as_ref(),
+        &req.creds,
+        true,
+        deadline,
+    )
+    .await
     {
         Ok(c) => c,
         Err(e) => {
@@ -1137,7 +1272,7 @@ async fn run_chat_stream(
         }
     };
 
-    let (items, _, uploaded_paths) = match prepare_items(&mut conn, &req.prompt, &req.refs).await {
+    let (items, upload_hashes, uploaded_paths) = match prepare_items(&mut conn, &req.prompt, &req.refs).await {
         Ok(v) => v,
         Err(e) => {
             conn.close().await;
@@ -1173,6 +1308,18 @@ async fn run_chat_stream(
             return;
         }
     };
+
+    let media_dir_opt: Option<PathBuf> = {
+        let trimmed = req.media_dir.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    };
+    let collect_enabled = media_dir_opt.is_some();
+    let mut seen_media: HashSet<String> = HashSet::new();
+    let mut pending_media: Vec<(&'static str, Candidate)> = Vec::new();
 
     let mut sent = String::new();
     let mut sub_sid: Option<u64> = None;
@@ -1215,6 +1362,11 @@ async fn run_chat_stream(
                     }
                 }
                 let pl = obj.get("payload").unwrap_or(&Value::Null);
+                if evn == "delta.presentation" {
+                    let ev_wrap = json!({"event_name": "delta.presentation", "payload": pl});
+                    collect_chat_media(&ev_wrap, collect_enabled, &mut seen_media, &mut pending_media);
+                    continue;
+                }
                 if evn == "agent.status" {
                     if let Some(st_txt) = extract_status_text(pl) {
                         if st_txt != last_status {
@@ -1274,6 +1426,8 @@ async fn run_chat_stream(
                         continue;
                     }
                     let full = extract_done_text(pl);
+                    let ev_wrap = json!({"event_name": "message.assistant", "display_text": full, "payload": pl});
+                    collect_chat_media(&ev_wrap, collect_enabled, &mut seen_media, &mut pending_media);
                     if !full.is_empty() && sent.is_empty() {
                         sent = full.clone();
                         let _ = send_ndjson(&tx, json!({"type": "delta", "text": full})).await;
@@ -1281,11 +1435,14 @@ async fn run_chat_stream(
                 } else if evn == "task.status" {
                     let st_val = pl.get("status").and_then(|v| v.as_str()).unwrap_or("");
                     let sub_cnt = pl.get("active_subagent_count").and_then(|v| v.as_i64()).unwrap_or(0);
-                    if matches!(st_val, "completed" | "failed" | "idle") && sub_cnt == 0 {
+                    let agent_id = pl.get("agent_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let root_id = pl.get("root_agent_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let is_subagent_ev = !agent_id.is_empty() && !root_id.is_empty() && agent_id != root_id;
+                    if !is_subagent_ev && matches!(st_val, "completed" | "failed" | "idle") && sub_cnt == 0 {
                         if let Some(s) = sub_sid.take() {
                             conn.send_reset(s).await;
                         }
-                        if !sent.is_empty() {
+                        if !sent.is_empty() || !pending_media.is_empty() {
                             can_reuse = true;
                             finished = true;
                         }
@@ -1310,7 +1467,7 @@ async fn run_chat_stream(
                             }
                             if bc.end_body {
                                 sub_sid = None;
-                                if !sent.is_empty() {
+                                if !sent.is_empty() || !pending_media.is_empty() {
                                     can_reuse = true;
                                     finished = true;
                                 }
@@ -1319,7 +1476,7 @@ async fn run_chat_stream(
                         }
                         ServiceEventKind::Reset(_) => {
                             sub_sid = None;
-                            if !sent.is_empty() {
+                            if !sent.is_empty() || !pending_media.is_empty() {
                                 finished = true;
                             }
                             break 'push;
@@ -1340,7 +1497,7 @@ async fn run_chat_stream(
                                             }
                                             if bc.end_body {
                                                 sub_sid = None;
-                                                if !sent.is_empty() {
+                                                if !sent.is_empty() || !pending_media.is_empty() {
                                                     can_reuse = true;
                                                     finished = true;
                                                 }
@@ -1349,7 +1506,7 @@ async fn run_chat_stream(
                                         }
                                         ServiceEventKind::Reset(_) => {
                                             sub_sid = None;
-                                            if !sent.is_empty() {
+                                            if !sent.is_empty() || !pending_media.is_empty() {
                                                 finished = true;
                                             }
                                             break 'push;
@@ -1361,7 +1518,7 @@ async fn run_chat_stream(
                             Ok(None) => continue,
                             Err(_) => {
                                 sub_sid = None;
-                                if !sent.is_empty() {
+                                if !sent.is_empty() || !pending_media.is_empty() {
                                     finished = true;
                                 }
                                 break 'push;
@@ -1372,10 +1529,103 @@ async fn run_chat_stream(
                 }
                 Err(_) => {
                     sub_sid = None;
-                    if !sent.is_empty() {
+                    if !sent.is_empty() || !pending_media.is_empty() {
                         finished = true;
                     }
                     break 'push;
+                }
+            }
+        }
+    }
+
+    // If Muse said media generation is in progress inside chat, wait while daemon is still working
+    // and collect any late delta.presentation / assistant media from history before closing.
+    if let Some(ref mdir) = media_dir_opt {
+        if let Some(s) = sub_sid.take() {
+            conn.send_reset(s).await;
+            can_reuse = false;
+        }
+        let is_err_reply =
+            is_quota_exhausted(&sent) || is_region_blocked(&sent) || is_service_busy(&sent);
+        if pending_media.is_empty()
+            && !tx.is_closed()
+            && !is_err_reply
+            && (is_media_status_pending(&sent) || is_daemon_actively_working(&mut conn).await)
+        {
+            let hist_path = format!(
+                "/chat/history?limit=25&session_id={}",
+                utf8_percent_encode(&session_id, PATH_ENCODE_SET)
+            );
+            let mut idle_polls = 0u32;
+            let mut hist_fail = 0u32;
+            while Instant::now() < deadline && !tx.is_closed() {
+                if let Ok((200, _, hb)) = conn.request("GET", &hist_path, &[], Duration::from_secs(10)).await {
+                    hist_fail = 0;
+                    if let Ok(hv) = serde_json::from_slice::<Value>(&hb) {
+                        if let Some(evs) = hv.pointer("/result/chat_events").and_then(|v| v.as_array()) {
+                            for ev in evs {
+                                let eseq = ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+                                if eseq > max_seq {
+                                    max_seq = eseq;
+                                }
+                                if req.baseline_seq > 0 && eseq > 0 && eseq <= req.baseline_seq {
+                                    continue;
+                                }
+                                collect_chat_media(ev, collect_enabled, &mut seen_media, &mut pending_media);
+                            }
+                        }
+                    }
+                } else {
+                    hist_fail += 1;
+                    if hist_fail >= 3 {
+                        break;
+                    }
+                }
+                if !pending_media.is_empty() {
+                    break;
+                }
+                if is_daemon_idle(&mut conn).await {
+                    idle_polls += 1;
+                    if idle_polls >= 2 {
+                        break;
+                    }
+                } else {
+                    idle_polls = 0;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+        if !pending_media.is_empty() && !tx.is_closed() && tokio::fs::create_dir_all(mdir).await.is_ok() {
+            for (expect, cand) in &pending_media {
+                if tx.is_closed() || Instant::now() >= deadline {
+                    break;
+                }
+                if let Ok(Some(v)) = download_candidate(
+                    &st,
+                    &mut conn,
+                    &req.account_id,
+                    &req.creds,
+                    req.proxy.as_ref(),
+                    cand,
+                    expect,
+                    &upload_hashes,
+                    mdir,
+                    deadline,
+                )
+                .await
+                {
+                    let _ = send_ndjson(
+                        &tx,
+                        json!({
+                            "type": "media",
+                            "filename": v["filename"],
+                            "kind": v["kind"],
+                            "mime": v["mime"],
+                            "size": v["size"],
+                        }),
+                    )
+                    .await;
+                    finished = true;
                 }
             }
         }
@@ -1407,15 +1657,21 @@ async fn handle_delete_session(
     State(st): State<Arc<AppState>>,
     Json(req): Json<DeleteSessionReq>,
 ) -> Json<Value> {
-    let mut conn = match st
-        .pool
-        .checkout(&req.account_id, req.proxy.as_ref(), &req.creds, true)
-        .await
+    let timeout = Duration::from_secs_f64(req.timeout.max(3.0));
+    let deadline = Instant::now() + timeout;
+    let mut conn = match checkout_with_proxy_retry(
+        &st.pool,
+        &req.account_id,
+        req.proxy.as_ref(),
+        &req.creds,
+        true,
+        deadline,
+    )
+    .await
     {
         Ok(c) => c,
         Err(e) => return Json(json!({"ok": false, "message": e})),
     };
-    let timeout = Duration::from_secs_f64(req.timeout.max(3.0));
     let body = json!({"method": "/api/session/delete", "session_id": req.session_id}).to_string();
     let mut deleted = false;
     let mut can_reuse = false;
@@ -1444,9 +1700,30 @@ async fn handle_delete_session(
     Json(json!({"ok": deleted}))
 }
 
+fn start_parent_stdin_watchdog() {
+    if std::env::var("MUSE_RUST_WATCH_STDIN").as_deref() != Ok("1") {
+        return;
+    }
+    // Exit automatically when parent Python process closes stdin (including kill or crash).
+    std::thread::spawn(|| {
+        use std::io::Read;
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0u8; 64];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => std::process::exit(0),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => std::process::exit(0),
+            }
+        }
+    });
+}
+
 #[tokio::main]
 async fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    start_parent_stdin_watchdog();
     let bind = std::env::var("MUSE_RUST_BIND").unwrap_or_else(|_| "127.0.0.1:18619".to_string());
     let addr: SocketAddr = bind.parse().expect("invalid MUSE_RUST_BIND");
     let state = Arc::new(AppState {
@@ -1463,9 +1740,16 @@ async fn main() {
         .layer(DefaultBodyLimit::max(150 * 1024 * 1024))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("bind muse-noise-worker failed");
+    let socket = if addr.is_ipv6() {
+        tokio::net::TcpSocket::new_v6()
+    } else {
+        tokio::net::TcpSocket::new_v4()
+    }
+    .expect("create muse-noise-worker socket failed");
+    #[cfg(unix)]
+    let _ = socket.set_reuseaddr(true);
+    socket.bind(addr).expect("bind muse-noise-worker failed");
+    let listener = socket.listen(16384).expect("listen muse-noise-worker failed");
     eprintln!("muse-noise-worker listening on http://{addr}");
     axum::serve(listener, app).await.expect("serve failed");
 }
@@ -1533,5 +1817,72 @@ mod tests {
             extract_status_text(&json!({"activity_text": "Searching the web", "activity_code": "search"})),
             Some("Searching the web".to_string())
         );
+    }
+
+    #[test]
+    fn test_transient_proxy_connect_err_classification() {
+        assert!(is_transient_proxy_connect_err("proxy_err: HTTP CONNECT rejected (HTTP/1.1 502 Bad Gateway)"));
+        assert!(is_transient_proxy_connect_err("proxy_err: HTTP proxy TCP connect timed out"));
+        assert!(is_transient_proxy_connect_err("proxy_err: HTTP proxy closed connection"));
+        assert!(!is_transient_proxy_connect_err("proxy_err: HTTP CONNECT rejected (HTTP/1.1 407 Proxy Authentication Required)"));
+        assert!(!is_transient_proxy_connect_err("proxy_err: invalid proxy url: bad"));
+    }
+
+    #[test]
+    fn test_request_timeout_err_classification() {
+        assert!(is_request_timeout_err("timeout"));
+        assert!(is_request_timeout_err("timeout waiting for GET /chat/history?limit=25&session_id=abc"));
+        assert!(!is_request_timeout_err("ws_closed: Noise WebSocket closed"));
+        assert!(!is_request_timeout_err("ws send timed out"));
+    }
+
+    #[tokio::test]
+    async fn test_load_ref_bytes_from_path_and_base64() {
+        let tmp = std::env::temp_dir().join(format!("muse_ref_test_{}.bin", Uuid::new_v4().simple()));
+        let sample = b"spooled reference payload bytes";
+        tokio::fs::write(&tmp, sample).await.unwrap();
+        let from_path = RefInput {
+            mime: "image/png".to_string(),
+            data_base64: String::new(),
+            path: Some(tmp.to_string_lossy().to_string()),
+            ext: ".png".to_string(),
+            filename: None,
+            kind: None,
+        };
+        let got_path = load_ref_bytes(&from_path, 0).await.unwrap();
+        assert_eq!(got_path, sample);
+        let _ = tokio::fs::remove_file(&tmp).await;
+
+        let from_b64 = RefInput {
+            mime: "image/png".to_string(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(sample),
+            path: None,
+            ext: ".png".to_string(),
+            filename: None,
+            kind: None,
+        };
+        let got_b64 = load_ref_bytes(&from_b64, 0).await.unwrap();
+        assert_eq!(got_b64, sample);
+
+        let parsed: RefInput = serde_json::from_value(json!({
+            "mime": "image/png",
+            "path": "/tmp/sample.png",
+            "ext": ".png"
+        }))
+        .unwrap();
+        assert!(parsed.data_base64.is_empty());
+        assert_eq!(parsed.path.as_deref(), Some("/tmp/sample.png"));
+    }
+
+    #[tokio::test]
+    async fn test_health_advertises_ref_path_capability() {
+        let state = Arc::new(AppState {
+            pool: NoisePool::new(),
+            active_tasks: AtomicUsize::new(0),
+        });
+        let Json(payload) = health(State(state)).await;
+        assert_eq!(payload["status"], "ok");
+        assert_eq!(payload["supports_ref_path"], true);
+        assert_eq!(payload["version"], env!("CARGO_PKG_VERSION"));
     }
 }

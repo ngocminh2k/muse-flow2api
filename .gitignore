@@ -34,13 +34,15 @@ wheels/
 data/accounts.json
 data/proxies.json
 data/proxy-settings.json
+data/vpn-accounts.json
+data/vpn-profiles/
+data/ref_spool/
 data/admin_auth.json
 data/wireguard/
 data/tunnel.json
 data/tunnel-cf/
 data/bin/
 data/tasks.json
-data/flow_profiles.json
 data/muse2api.db*
 *.accounts.backup.json
 data/*.accounts.backup.json
@@ -53,7 +55,7 @@ data/downloads/*
 data/thumbnails/
 data/auto_import_errors/
 !data/downloads/.gitkeep
-# Tài khoản email tạm thời (chứa mật khẩu rõ để nhận mã xác minh đăng nhập muse.ai) — tuyệt đối không commit
+# Tài khoản email tạm thời (chứa mật khẩu rõ để nhận mã xác minh đăng nhập muse.ai), tuyệt đối không commit
 data/mail_accounts.txt
 chrome-profile/
 muse2api-profiles/
@@ -76,8 +78,9 @@ Thumbs.db
 *.tar.gz
 *.tar
 
-# Independent generation queue settings
+# Independent generation queue & runtime settings
 data/generation-queue.json
+data/runtime-settings.json
 
 # Desktop app build artifacts
 desktop/.build/
@@ -90,3 +93,6 @@ desktop/src-tauri/gen/
 web/node_modules/
 web/dist/
 
+data/flow_profiles.json
+data/flow_settings.json
+data/flow_config.json

@@ -1,16 +1,18 @@
-"""Unit tests for zero-Chromium Noise transport, 7-day quota detection, task pruning, and wireproxy limits."""
+"""Unit tests for zero-Chromium Noise transport, 7-day quota detection, task pruning, and wiremux single-process pool."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 HOME = tempfile.TemporaryDirectory(prefix="m2a-noise-test-")
@@ -21,8 +23,8 @@ os.environ.update(
     MUSE2API_AUTO_UPDATE="0",
 )
 
-from config import Config  # noqa: E402
-from engine import (  # noqa: E402
+from muse2api.config import Config  # noqa: E402
+from muse2api.engine import (  # noqa: E402
     MuseAuthError,
     MuseEngine,
     MuseGenerationError,
@@ -31,9 +33,9 @@ from engine import (  # noqa: E402
     MuseQuotaExhaustedError,
     MuseServiceBusyError,
 )
-import noise_client as nc  # noqa: E402
-from proxy_pool import ProxyPoolManager  # noqa: E402
-from store import Store  # noqa: E402
+from muse2api import noise_client as nc  # noqa: E402
+from muse2api.proxy_pool import ProxyPoolManager  # noqa: E402
+from muse2api.store import Store  # noqa: E402
 
 
 class _MockNoiseResponder:
@@ -235,7 +237,7 @@ class EngineNoiseRoutingAndQuotaTests(unittest.TestCase):
         if not nc.NOISE_AVAILABLE:
             self.skipTest("OpenSSL libcrypto unavailable")
         # Protocol fallback error triggers browser path in auto mode.
-        with patch("engine.NoiseClient") as mock_nc, \
+        with patch("muse2api.engine.NoiseClient") as mock_nc, \
                 patch.object(self.engine, "_should_use_noise", return_value=True), \
                 patch.object(self.engine, "start") as mock_start, \
                 patch.object(self.engine, "ensure_page") as mock_ep, \
@@ -257,7 +259,7 @@ class EngineNoiseRoutingAndQuotaTests(unittest.TestCase):
             MuseModelRefusalError("refused"),
             MuseServiceBusyError("503"),
         ):
-            with patch("engine.NoiseClient") as mock_nc, \
+            with patch("muse2api.engine.NoiseClient") as mock_nc, \
                     patch.object(self.engine, "start") as mock_start:
                 mock_nc.return_value.generate.side_effect = domain_err
                 with self.assertRaises(type(domain_err)):
@@ -266,7 +268,7 @@ class EngineNoiseRoutingAndQuotaTests(unittest.TestCase):
 
         # transport="noise" never falls back to Chromium.
         self.cfg.transport = "noise"
-        with patch("engine.NoiseClient") as mock_nc, patch.object(self.engine, "start") as mock_start:
+        with patch("muse2api.engine.NoiseClient") as mock_nc, patch.object(self.engine, "start") as mock_start:
             mock_nc.return_value.generate.side_effect = nc.NoiseFallbackError("ws down")
             with self.assertRaises(MuseGenerationError):
                 self.engine.generate({"hatch_sess": "tok"}, "a cat", expect="image", timeout=60)
@@ -274,17 +276,93 @@ class EngineNoiseRoutingAndQuotaTests(unittest.TestCase):
 
     def test_7_day_rolling_video_quota_regex(self):
         for txt in (
-            "\u8fd9\u6761\u4ecd\u672a\u751f\u6210\u6210\u529f\uff1a\u8fd1 7 \u5929\u7684\u89c6\u9891\u989d\u5ea6\u5df2\u8fbe\u4e0a\u9650\uff0c\u6682\u65e0\u53ef\u64ad\u653e\u6587\u4ef6\uff0c\u6574\u6761 5 \u79d2\u955c\u5934\u7f3a\u5931\u3002",
+            "这条仍未生成成功：近 7 天的视频额度已达上限，暂无可播放文件，整条 5 秒镜头缺失。",
             "Your video limit for the last 7 days has been reached.",
             "7-day video quota exhausted.",
-            "\u672c\u5468\u89c6\u9891\u989d\u5ea6\u5df2\u7528\u5b8c\uff0c\u8bf7\u7b49\u5f85\u6062\u590d\u3002",
+            "本周视频额度已用完，请等待恢复。",
         ):
             self.assertTrue(MuseEngine._media_quota_exhausted(txt), f"missed: {txt}")
             self.assertFalse(MuseEngine._media_status_pending(txt), f"pending false positive: {txt}")
-        self.assertFalse(MuseEngine._media_quota_exhausted("\u8fd1 7 \u5929\u5185\u5df2\u6210\u529f\u751f\u6210 3 \u6761\u89c6\u9891\u3002"))
+        self.assertFalse(MuseEngine._media_quota_exhausted("近 7 天内已成功生成 3 条视频。"))
         self.assertTrue(MuseEngine._media_status_pending(
-            "\u5df2\u6309\u4f60\u521a\u4e0a\u4f20\u7684\u8fd9\u5f20\u56fe\u4f5c\u4e3a\u7b2c\u4e00\u5e27\uff0c\u5f00\u59cb\u751f\u6210\u4e86\uff1a16:9 \u6a2a\u5c4f\u30015 \u79d2\u3002\u751f\u6210\u5b8c\u6210\u540e\u6211\u4f1a\u76f4\u63a5\u628a\u6210\u54c1\u89c6\u9891\u53d1\u5230\u8fd9\u91cc\u3002"
+            "已按你刚上传的这张图作为第一帧，开始生成了：16:9 横屏、5 秒。生成完成后我会直接把成品视频发到这里。"
         ))
+
+    def test_multilingual_error_classification_tags_and_tool_signals(self):
+        # Explicit [MUSE_ERR:...] tags (single code matches; echoed tag list does not)
+        self.assertTrue(MuseEngine._media_quota_exhausted("[MUSE_ERR:QUOTA_7D] Hết lượt."))
+        self.assertEqual(MuseEngine._summarize_model_error("[MUSE_ERR:QUOTA_7D] Hết lượt", "quota"), "7-day video limit reached")
+        self.assertEqual(MuseEngine._summarize_model_error("[MUSE_ERR:QUOTA_24H] Hết lượt", "quota"), "24h video limit reached")
+        self.assertTrue(MuseEngine._media_region_blocked("[MUSE_ERR:REGION] Không hỗ trợ."))
+        self.assertEqual(MuseEngine._summarize_model_error("[MUSE_ERR:REGION] Không hỗ trợ.", "refusal"), "Region or IP not supported by Muse")
+        self.assertTrue(MuseEngine._media_service_busy("[MUSE_ERR:BUSY] Đang bận."))
+        self.assertFalse(MuseEngine._media_quota_exhausted("Use [MUSE_ERR:QUOTA] or [MUSE_ERR:REGION]"))
+
+        # Vietnamese and other languages
+        for txt, expected in (
+            ("Mình đã thử tạo ngay bằng kênh tích hợp nhưng tài khoản đã hết hạn mức video trong 7 ngày qua.", "7-day video limit reached"),
+            ("Tài khoản đã chạm giới hạn tạo video trong 24 giờ, vui lòng thử lại sau.", "24h video limit reached"),
+            ("Trong khung này sợi yến còn nằm gần đáy lọ. Khi hạn mức hồi lại mình sẽ tạo video.", "Video quota reached"),
+            ("過去7日間の動画生成枠の上限に達しました。", "7-day video limit reached"),
+            ("24시간 동영상 생성 한도에 도달했습니다.", "24h video limit reached"),
+            ("Has alcanzado el límite semanal de cuota de video.", "7-day video limit reached"),
+            ("Votre quota quotidien de 24 heures est épuisé.", "24h video limit reached"),
+            ("Das wöchentliche Kontingent für 7 Tage wurde erreicht.", "7-day video limit reached"),
+            ("Лимит генерации видео за 7 дней исчерпан.", "7-day video limit reached"),
+            ("Kuota pembuatan video 24 jam Anda sudah habis.", "24h video limit reached"),
+            ("โควต้าสร้างวิดีโอ 7 วันของคุณหมดแล้ว", "7-day video limit reached"),
+        ):
+            self.assertTrue(MuseEngine._media_quota_exhausted(txt), f"missed quota: {txt}")
+            self.assertFalse(MuseEngine._media_status_pending(txt), f"pending false positive: {txt}")
+            self.assertEqual(MuseEngine._summarize_model_error(txt, "quota"), expected)
+
+        vi_region = "Mình đã thử tạo ngay bằng kênh tích hợp nhưng khu vực của bạn hiện không hỗ trợ tạo video."
+        self.assertTrue(MuseEngine._media_region_blocked(vi_region))
+        self.assertTrue(bool(MuseEngine._media_refusal_text(vi_region, "video")))
+        self.assertEqual(MuseEngine._summarize_model_error(vi_region, "refusal"), "Region or IP not supported by Muse")
+        self.assertIsNone(nc._BUILTIN_PROMPT_RE.search(vi_region))
+
+        self.assertTrue(MuseEngine._media_service_busy("Dịch vụ tạo video đang quá tải, tạm thời không khả dụng."))
+        self.assertTrue(MuseEngine._media_policy_rejected("Yêu cầu này vi phạm chính sách nội dung của Muse."))
+        self.assertFalse(MuseEngine._media_quota_exhausted("Image height is 429px on a sunny table."))
+        self.assertFalse(MuseEngine._media_region_blocked("Settings\nRegion: US\nVideo"))
+
+        # Raw non-user tool error fallback in history events
+        hist_quota = [
+            {"event_name": "message.user", "display_text": "prompt text"},
+            {"event_name": "tool.result", "payload": {"role": "tool", "error": "7-day video quota exceeded"}},
+            {"event_name": "message.assistant", "display_text": "Chưa có file video để giao."},
+        ]
+        with self.assertRaises(MuseQuotaExhaustedError) as ctx:
+            nc._raise_classified_failure(self.engine, "Chưa có file video để giao.", hist_quota, "video")
+        self.assertEqual(str(ctx.exception), "7-day video limit reached")
+
+        # User prompt alone must not trigger tool-error fallback
+        hist_user_only = [
+            {"event_name": "message.user", "display_text": "A poster about 7-day video quota exceeded"},
+            {"event_name": "message.assistant", "display_text": "Chưa có file video để giao."},
+        ]
+        with self.assertRaises(MuseGenerationError) as ctx2:
+            nc._raise_classified_failure(self.engine, "Chưa có file video để giao.", hist_user_only, "video")
+        self.assertTrue(str(ctx2.exception).startswith("Muse returned text only:"))
+
+        # Tagged refusals must survive _media_refusal_text -> _summarize_model_error even without keyword prose
+        tagged_policy = "[MUSE_ERR:POLICY] 生成失败，未产出可播放的 MP4。这条镜头被视频生成服务拦截了。"
+        refusal_p = MuseEngine._media_refusal_text(tagged_policy, "video")
+        self.assertEqual(MuseEngine._summarize_model_error(refusal_p, "refusal"), "Prompt rejected by Muse content policy")
+        self.assertFalse(MuseEngine._media_status_pending(tagged_policy))
+
+        tagged_region = "[MUSE_ERR:REGION] 视频无法生成。"
+        refusal_r = MuseEngine._media_refusal_text(tagged_region, "video")
+        self.assertEqual(MuseEngine._summarize_model_error(refusal_r, "refusal"), "Region or IP not supported by Muse")
+
+        untagged_block = "生成失败，未产出可播放的 MP4。这条镜头被视频生成服务拦截了。"
+        self.assertTrue(MuseEngine._media_policy_rejected(untagged_block))
+        self.assertEqual(MuseEngine._summarize_model_error(untagged_block, "refusal"), "Prompt rejected by Muse content policy")
+        self.assertEqual(
+            MuseEngine._summarize_model_error("甲" * 700 + " safety filter triggered", "refusal"),
+            "Prompt rejected by Muse content policy",
+        )
 
 
 class StorePruneAndWireproxyEnvTests(unittest.TestCase):
@@ -324,8 +402,8 @@ class StorePruneAndWireproxyEnvTests(unittest.TestCase):
             self.assertIn("active_q", st2.tasks)
             self.assertIn("done_69", st2.tasks)
 
-    def test_wireproxy_spawns_with_gomemlimit(self):
-        with tempfile.TemporaryDirectory(prefix="m2a-wp-env-") as td:
+    def test_wiremux_spawns_single_process_with_stdin_pipe(self):
+        with tempfile.TemporaryDirectory(prefix="m2a-wm-env-") as td:
             cfg = Config(base_dir=td, profile_root=td)
             cfg.ensure_dirs()
             mgr = ProxyPoolManager(cfg)
@@ -339,16 +417,17 @@ class StorePruneAndWireproxyEnvTests(unittest.TestCase):
             fake_proc = MagicMock()
             fake_proc.pid = 99999
             fake_proc.poll.return_value = None
-            with patch.object(mgr, "wireproxy_available", return_value=True), \
-                    patch("proxy_pool.subprocess.Popen", return_value=fake_proc) as popen_mock, \
-                    patch("proxy_pool.socket.create_connection") as sock_mock:
+            fake_proc.stdin = MagicMock()
+            with patch.object(mgr, "wiremux_available", return_value=True), \
+                    patch("muse2api.proxy_pool.subprocess.Popen", return_value=fake_proc) as popen_mock, \
+                    patch("muse2api.proxy_pool.socket.create_connection") as sock_mock:
                 sock_mock.return_value.__enter__.return_value = MagicMock()
                 mgr.start_entry("wg_envtest")
-                env_passed = popen_mock.call_args.kwargs["env"]
-                self.assertEqual(env_passed["GOMAXPROCS"], "1")
-                self.assertEqual(env_passed["GOMEMLIMIT"], "10MiB")
-                self.assertEqual(env_passed["GOGC"], "20")
+                cmd = popen_mock.call_args.args[0]
+                self.assertEqual(cmd[1], "serve")
+                self.assertEqual(popen_mock.call_args.kwargs["stdin"], subprocess.PIPE)
             mgr.stop_all()
+            fake_proc.stdin.close.assert_called_once()
 
     def test_warm_connection_pool_and_session_seed(self):
         nc.invalidate_token_cache()

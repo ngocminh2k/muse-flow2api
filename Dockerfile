@@ -1,12 +1,15 @@
-FROM golang:1.26-alpine AS wg-builder
-RUN apk add --no-cache git
-RUN CGO_ENABLED=0 go install github.com/windtf/wireproxy/cmd/wireproxy@v1.1.3
-
 FROM rust:slim-bookworm AS rust-builder
-WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /build/rust-worker
 COPY rust-worker/Cargo.toml rust-worker/Cargo.lock* ./
 COPY rust-worker/src ./src
 RUN cargo build --release
+
+ARG WIREMUX_REPO=https://github.com/HadesDev99/wiremux.git
+ARG WIREMUX_REF=v2.0.2
+WORKDIR /build/wiremux
+RUN git clone --depth 1 --branch "${WIREMUX_REF}" "${WIREMUX_REPO}" . \
+    && cargo build --release --locked --bin wiremux
 
 FROM python:3.11-slim-bookworm
 
@@ -14,6 +17,7 @@ FROM python:3.11-slim-bookworm
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     MALLOC_ARENA_MAX=2 \
+    PYTHONPATH=/app/src \
     MUSE2API_HOME=/app \
     MUSE2API_HOST=0.0.0.0 \
     MUSE2API_PORT=18610 \
@@ -29,6 +33,7 @@ WORKDIR /app
 # Cài đặt Chromium, phông chữ và các gói phụ thuộc cốt lõi
 RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium \
+    xvfb \
     ffmpeg \
     fonts-wqy-zenhei \
     fonts-freefont-ttf \
@@ -39,15 +44,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=wg-builder /go/bin/wireproxy /usr/local/bin/wireproxy
-COPY --from=rust-builder /build/target/release/muse-noise-worker /usr/local/bin/muse-noise-worker
+COPY --from=rust-builder /build/wiremux/target/release/wiremux /usr/local/bin/wiremux
+COPY --from=rust-builder /build/rust-worker/target/release/muse-noise-worker /usr/local/bin/muse-noise-worker
 
 # Cài đặt thư viện Python phụ thuộc
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Sao chép mã nguồn và các thư mục cần thiết
-COPY admin.html guided_login.html app.py auto_import.py cdp.py config.py engine.py flow_watermark.py guided_login.py image_converter.py noise_client.py rust_bridge.py store.py proxy.py proxy_pool.py tunnel.py generation_timing.py thumbnails.py version.json chat_protocol.py mcp_server.py schema_validator.py thread_cache.py ./
+COPY pyproject.toml version.json ./
+COPY src/ ./src/
 COPY deploy/ ./deploy/
 COPY tools/ ./tools/
 
@@ -59,4 +65,4 @@ VOLUME ["/app/data"]
 EXPOSE 18610
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["python", "-m", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "18610", "--backlog", "2048"]
+CMD ["python", "-m", "uvicorn", "muse2api.app:app", "--host", "0.0.0.0", "--port", "18610", "--backlog", "16384"]

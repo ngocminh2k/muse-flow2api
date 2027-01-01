@@ -10,13 +10,14 @@ import tempfile
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 
 def import_app(home):
     os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home,
                       MUSE2API_KEY="test-only")
-    spec = importlib.util.spec_from_file_location("muse_media_candidate", ROOT / "app.py")
+    spec = importlib.util.spec_from_file_location("muse_media_candidate", ROOT / "src" / "muse2api" / "app.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -91,25 +92,25 @@ with tempfile.TemporaryDirectory() as home:
     kinds = app._reference_kinds(prepared)
     assert kinds == ["image", "video", "audio"]
     prompt = app.build_video_prompt(req, kinds)
-    assert "1 image, 1 video, 1 audio file" in prompt and "use the first" not in prompt
-    assert "Attachment map: [\u56fe1] / @Image1 is attachment #1 (image), [\u89c6\u98911] / @Video1 is attachment #2 (video), [\u97f3\u98911] / @Audio1 is attachment #3 (audio file)" in prompt
-    tokens = app.build_video_prompt(app.VideoRequest(prompt="[\u56fe2] walks into [\u56fe1]", images=["a", "b"]), ["image", "image"])
-    assert "[\u56fe2] / @Image2 is attachment #2 (image)" in tokens and "if unspecified use the first" in tokens
+    assert "1 image, 1 video, 1 audio clip" in prompt and "first image" not in prompt
+    assert "Attachment map: @Image1 is attachment 1 (image), @Video1 is attachment 2 (video), @Audio1 is attachment 3 (audio clip)" in prompt
+    tokens = app.build_video_prompt(app.VideoRequest(prompt="[图2] 走进 [图1]", images=["a", "b"]), ["image", "image"])
+    assert "[图2] / @Image2 is attachment 2 (image)" in tokens and "using the first image as the main starting frame if unspecified" in tokens
     plain = app.build_video_prompt(app.VideoRequest(prompt="x", images=["a", "b"]), ["image", "image"])
-    assert "Attachment map" not in plain and "use the first as the main starting frame" in plain
+    assert "Attachment map" not in plain and "use the first image as the main starting frame" in plain
     two_videos = app.build_video_prompt(app.VideoRequest(prompt="x", videos=["a", "b"]), ["video", "video"])
-    assert "[\u89c6\u98912] / @Video2 is attachment #2 (video)" in two_videos
+    assert "@Video2 is attachment 2 (video)" in two_videos
     assert "image-to-video" not in app.build_video_prompt(app.VideoRequest(prompt="x", videos=["v"], size="16:9"), ["video"])
     assert "image-to-video" in app.build_video_prompt(app.VideoRequest(prompt="x", image="i", size="16:9"))
     video_only = app.build_video_prompt(app.VideoRequest(prompt="x", videos=["v"]), ["video"])
-    assert "1 video" in video_only and "use the first" not in video_only
+    assert "1 video" in video_only and "first image" not in video_only
     image_prompt = app.build_image_prompt(app.ImageRequest(prompt="x", videos=["v"]), ["video"])
-    assert "1 video" in image_prompt and "CLEAN IMAGE" not in image_prompt
-    assert "[\u89c6\u98911] / @Video1 is attachment #1 (video)" in image_prompt
-    image_tokens = app.build_image_prompt(app.ImageRequest(prompt="[\u56fe1] wears the clothes from [\u56fe2]", images=["a", "b"]), ["image", "image"])
-    assert "Attachment map: [\u56fe1] / @Image1 is attachment #1 (image), [\u56fe2] / @Image2 is attachment #2 (image)" in image_tokens
+    assert "1 video" in image_prompt and "Clean image requirement" not in image_prompt
+    assert "@Video1 is attachment 1 (video)" in image_prompt
+    image_tokens = app.build_image_prompt(app.ImageRequest(prompt="[图1] 穿上 [图2] 的衣服", images=["a", "b"]), ["image", "image"])
+    assert "Attachment map: [图1] / @Image1 is attachment 1 (image), [图2] / @Image2 is attachment 2 (image)" in image_tokens
     legacy = app.build_video_prompt(app.VideoRequest(prompt="x", image="i"))
-    assert "first-frame reference" in legacy
+    assert "strictly as the first frame" in legacy
     print("PASS: ordered media fields, count limit and media-aware prompts")
 
     class FakeForm(dict):
@@ -161,7 +162,7 @@ with tempfile.TemporaryDirectory() as home:
     print("PASS: multipart image/video/audio fields")
 
 
-    # When the page renders a just-uploaded file as the "result", ignore it by hash and keep waiting for the real output
+    # 页面把刚上传的素材渲染成"结果"时，按哈希忽略并继续等待真正的成品
     media = Path(home, "media")
     guard = app.MuseEngine(SimpleNamespace(profile_dir=home, media_dir=str(media)))
     upload_bytes, result_bytes = mp4(4), mp4(5) + b"generated"
